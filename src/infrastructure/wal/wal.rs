@@ -31,6 +31,15 @@ pub struct Wal {
     pub(crate) test_io_hook: crate::infrastructure::wal::test_support::TestIoHookSlot,
 }
 
+pub(crate) struct Recovery {
+    segments: Vec<u64>,
+    read_start: WalOffset,
+    active_id: u64,
+    active_len: u64,
+    active_file_len: u64,
+    capacity: Arc<Capacity>,
+}
+
 impl Wal {
     pub async fn open(options: WalOptions) -> Result<(Self, WalSubscription)> {
         tokio::task::spawn_blocking(move || Self::open_blocking(options, false))
@@ -56,14 +65,23 @@ impl Wal {
             anyhow::bail!("WAL_QUEUE_CAPACITY must be greater than zero");
         }
         capacity::validate_limit("WAL_MAX_BYTES", options.max_bytes, options.segment_bytes)?;
-        let journal = Arc::new(Journal::open(options.dir.clone())?);
+        let journal = Journal::open(options.dir.clone())?;
+        let recovery = Self::inspect(&journal, options.max_bytes, require_targets)?;
+        Self::recover(options, journal, recovery)
+    }
 
-        let segments = list_segments(&options.dir)
-            .with_context(|| format!("listing WAL segments in {}", options.dir.display()))?;
+    pub(crate) fn inspect(
+        journal: &Journal,
+        max_bytes: u64,
+        require_targets: bool,
+    ) -> Result<Recovery> {
+        let dir = journal.dir();
+        let segments = list_segments(dir)
+            .with_context(|| format!("listing WAL segments in {}", dir.display()))?;
 
-        let committed = read_cursor(&options.dir)?;
+        let committed = read_cursor(dir)?;
         let recover_offset = |id| {
-            let path = segment_path(&options.dir, id);
+            let path = segment_path(dir, id);
             if require_targets {
                 let pending_from = match committed {
                     Some(offset) if id < offset.segment_id => u64::MAX,
@@ -81,26 +99,67 @@ impl Wal {
                     "WAL cursor points to a missing segment: cursor={off:?}, segments={segments:?}"
                 ));
             }
-            validate_committed_offset(
-                &segment_path(&options.dir, off.segment_id),
-                off.byte_offset,
-            )?;
+            validate_committed_offset(&segment_path(dir, off.segment_id), off.byte_offset)?;
         }
 
-        for &id in segments.iter().take(segments.len().saturating_sub(1)) {
-            if committed.is_some_and(|offset| id < offset.segment_id) {
-                continue;
-            }
-            let path = segment_path(&options.dir, id);
-            let file_len = fs::metadata(&path)
-                .with_context(|| format!("stat sealed WAL segment {id}"))?
+        let active_id = segments.last().copied().unwrap_or(1);
+        let read_start = committed.unwrap_or(WalOffset {
+            segment_id: segments.first().copied().unwrap_or(active_id),
+            byte_offset: 0,
+        });
+        let mut lengths = Vec::new();
+        let mut active_file_len = 0;
+        for &id in segments.iter().filter(|&&id| id >= read_start.segment_id) {
+            let file_len = fs::metadata(segment_path(dir, id))
+                .with_context(|| format!("stat WAL segment {id}"))?
                 .len();
             let valid_len = recover_offset(id)?;
-            if valid_len != file_len {
+            if id == active_id {
+                active_file_len = file_len;
+            } else if valid_len != file_len {
                 anyhow::bail!(
                     "sealed WAL segment {id} has an incomplete record at offset {valid_len}"
                 );
             }
+            lengths.push(valid_len);
+        }
+        let active_len = lengths.last().copied().unwrap_or(0);
+        let retained_previous = if active_len == 0 {
+            lengths.iter().rev().nth(1).copied()
+        } else {
+            None
+        };
+        let capacity = Capacity::recover_lengths(dir, max_bytes, lengths.into_iter().map(Ok))?;
+        capacity.validate_recovered_active(active_len, retained_previous)?;
+        Ok(Recovery {
+            segments,
+            read_start,
+            active_id,
+            active_len,
+            active_file_len,
+            capacity,
+        })
+    }
+
+    pub(crate) fn recover(
+        options: WalOptions,
+        journal: Journal,
+        recovery: Recovery,
+    ) -> Result<(Self, WalSubscription)> {
+        let journal = Arc::new(journal);
+        let Recovery {
+            segments,
+            read_start,
+            active_id,
+            active_len,
+            active_file_len,
+            capacity,
+        } = recovery;
+        for &id in segments
+            .iter()
+            .filter(|&&id| id >= read_start.segment_id && id < active_id)
+        {
+            let path = segment_path(&options.dir, id);
             let file = fs::OpenOptions::new()
                 .append(true)
                 .open(&path)
@@ -108,31 +167,15 @@ impl Wal {
             file.sync_all()
                 .with_context(|| format!("syncing recovered WAL segment {}", path.display()))?;
         }
-
-        let (active_id, active_len) = match segments.last().copied() {
-            None => (1u64, 0u64),
-            Some(id) => {
-                let path = segment_path(&options.dir, id);
-                let file_len = fs::metadata(&path)
-                    .with_context(|| format!("stat WAL segment {id}"))?
-                    .len();
-                let valid = recover_offset(id)?;
-                if valid < file_len {
-                    truncate_to(&path, valid)
-                        .with_context(|| format!("truncating torn WAL segment {id}"))?;
-                    warn!(
-                        segment_id = id,
-                        reclaimed_bytes = file_len - valid,
-                        "healed torn WAL tail on recovery"
-                    );
-                }
-                (id, valid)
-            }
-        };
-        let read_start = committed.unwrap_or(WalOffset {
-            segment_id: segments.first().copied().unwrap_or(active_id),
-            byte_offset: 0,
-        });
+        if active_len < active_file_len {
+            truncate_to(&segment_path(&options.dir, active_id), active_len)
+                .with_context(|| format!("truncating torn WAL segment {active_id}"))?;
+            warn!(
+                segment_id = active_id,
+                reclaimed_bytes = active_file_len - active_len,
+                "healed torn WAL tail on recovery"
+            );
+        }
 
         let mut removed = false;
         for id in segments
@@ -150,21 +193,6 @@ impl Wal {
                 format!("syncing reclaimed WAL directory {}", options.dir.display())
             })?;
         }
-        let capacity = Capacity::recover(&options.dir, options.max_bytes)?;
-        let retained_previous = if active_len == 0 {
-            match segments.iter().rev().nth(1).copied() {
-                Some(id) if id >= read_start.segment_id => Some(
-                    fs::metadata(segment_path(&options.dir, id))
-                        .with_context(|| format!("stat retained WAL segment {id}"))?
-                        .len(),
-                ),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        capacity.validate_recovered_active(active_len, retained_previous)?;
-
         let handle = spawn_writer(
             Arc::clone(&journal),
             Arc::clone(&capacity),

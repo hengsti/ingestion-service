@@ -27,6 +27,12 @@ pub(crate) struct Journal {
 impl Journal {
     pub(crate) fn open(dir: PathBuf) -> Result<Self> {
         create_wal_directory(&dir)?;
+        let journal = Self::lock(dir)?;
+        journal.check_capabilities()?;
+        Ok(journal)
+    }
+
+    pub(crate) fn lock(dir: PathBuf) -> Result<Self> {
         let lock_path = dir.join(".journal.lock");
         let lock = OpenOptions::new()
             .read(true)
@@ -37,13 +43,15 @@ impl Journal {
             .with_context(|| format!("opening journal lock {}", lock_path.display()))?;
         fs4::FileExt::try_lock(&lock)
             .with_context(|| format!("acquiring exclusive journal lock {}", lock_path.display()))?;
-        check_directory_capabilities(&dir)?;
-
         Ok(Self {
             dir,
             _lock: lock,
             maintenance: Mutex::new(Maintenance::default()),
         })
+    }
+
+    pub(crate) fn check_capabilities(&self) -> Result<()> {
+        check_directory_capabilities(&self.dir)
     }
 
     pub(crate) fn dir(&self) -> &Path {

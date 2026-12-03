@@ -10,7 +10,9 @@ use std::{
 use anyhow::{bail, Context, Result};
 use tokio::sync::Notify;
 
-use crate::infrastructure::wal::{codec::MAX_WAL_RECORD_PAYLOAD_BYTES, segment};
+use crate::infrastructure::wal::codec::MAX_WAL_RECORD_PAYLOAD_BYTES;
+#[cfg(test)]
+use crate::infrastructure::wal::segment;
 
 pub(crate) const METADATA_RESERVE_BYTES: u64 = 64 * 1024;
 pub(crate) const SEGMENT_ALLOWANCE_BYTES: u64 = 4 * 1024;
@@ -49,21 +51,36 @@ pub struct Capacity {
 }
 
 impl Capacity {
+    #[cfg(test)]
     pub(crate) fn recover(dir: &Path, max_bytes: u64) -> Result<Arc<Self>> {
         let segments = segment::list_segments(dir)?;
+        Self::recover_lengths(
+            dir,
+            max_bytes,
+            segments.into_iter().map(|id| {
+                let path = segment::segment_path(dir, id);
+                Ok(fs::metadata(&path)
+                    .with_context(|| format!("reading journal segment size {}", path.display()))?
+                    .len())
+            }),
+        )
+    }
+
+    pub(super) fn recover_lengths(
+        dir: &Path,
+        max_bytes: u64,
+        lengths: impl Iterator<Item = Result<u64>>,
+    ) -> Result<Arc<Self>> {
         let mut used = METADATA_RESERVE_BYTES;
-        if segments.is_empty() {
+        let mut lengths = lengths.peekable();
+        if lengths.peek().is_none() {
             used = used
                 .checked_add(SEGMENT_ALLOWANCE_BYTES)
                 .context("journal capacity calculation overflowed")?;
         }
-        for id in segments {
-            let path = segment::segment_path(dir, id);
-            let bytes = fs::metadata(&path)
-                .with_context(|| format!("reading journal segment size {}", path.display()))?
-                .len();
+        for bytes in lengths {
             used = used
-                .checked_add(bytes)
+                .checked_add(bytes?)
                 .and_then(|sum| sum.checked_add(SEGMENT_ALLOWANCE_BYTES))
                 .context("journal capacity calculation overflowed")?;
         }

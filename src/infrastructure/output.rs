@@ -1,0 +1,432 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::config::sinks::{valid_sink_id, validate_influx_url, NamedSink, SinkBackend, MAX_SINKS};
+use crate::infrastructure::wal::{
+    capacity,
+    cursor::read_cursor,
+    journal::Journal,
+    recover::{last_valid_offset, validate_committed_offset},
+    segment::{
+        create_wal_directory, list_segments, parse_segment_id, segment_path, sync_directory,
+    },
+    subscription::WalSubscription,
+    types::WalOptions,
+    wal::{Recovery, Wal},
+};
+
+const INVENTORY: &str = "sinks.inventory.json";
+const INVENTORY_TMP: &str = "sinks.inventory.json.tmp";
+const ROOT_LOCK: &str = ".journal.lock";
+const INVENTORY_LIMIT: usize = 64 * 1024;
+const MQTT_SUBSCRIPTIONS: [&str; 2] = [".mqtt-subscriptions.0.json", ".mqtt-subscriptions.1.json"];
+
+/// Open named journals in configured sink order under a single locked output root.
+#[allow(dead_code, reason = "Named output startup is wired in issue #60")]
+pub struct OutputJournals {
+    pub outputs: Vec<(Wal, WalSubscription)>,
+    _root: Journal,
+}
+
+impl OutputJournals {
+    /// Validates replay ownership under the root lock and then starts the WAL writers.
+    ///
+    /// # Errors
+    /// Returns an error for an unsafe layout, changed destination identity, pending
+    /// owner removal, a journal ownership conflict, or a recovery failure.
+    #[allow(dead_code, reason = "Named output startup is wired in issue #60")]
+    pub async fn open(
+        root: PathBuf,
+        quarantine: PathBuf,
+        sinks: &[NamedSink],
+        segment_bytes: u64,
+        queue_capacity: usize,
+    ) -> Result<Self> {
+        let sinks = sinks.to_vec();
+        tokio::task::spawn_blocking(move || {
+            Self::open_blocking(&root, &quarantine, &sinks, segment_bytes, queue_capacity)
+        })
+        .await
+        .context("output journal startup task failed")?
+    }
+
+    fn open_blocking(
+        root: &Path,
+        quarantine: &Path,
+        sinks: &[NamedSink],
+        segment_bytes: u64,
+        queue_capacity: usize,
+    ) -> Result<Self> {
+        let root = prospective_directory(root)?;
+        let quarantine = prospective_directory(quarantine)?;
+        if path_contains(&root, &quarantine) || path_contains(&quarantine, &root) {
+            bail!("WAL_DIR and QUARANTINE_DIR must be separate, non-nested directories");
+        }
+        if !(1..=MAX_SINKS).contains(&sinks.len()) || queue_capacity == 0 {
+            bail!("invalid output sink count or WAL writer queue capacity");
+        }
+        let mut desired = BTreeMap::new();
+        for sink in sinks {
+            if !valid_sink_id(&sink.id)
+                || desired
+                    .insert(sink.id.clone(), ReplayIdentity::try_from(&sink.backend)?)
+                    .is_some()
+            {
+                bail!("invalid or duplicate output sink ID");
+            }
+            capacity::validate_limit("wal_max_bytes", sink.wal_max_bytes, segment_bytes)?;
+        }
+
+        let root_lock = root.join(ROOT_LOCK);
+        if let Some(metadata) = metadata(&root_lock)? {
+            if !metadata.is_file() {
+                bail!("invalid output root lock file");
+            }
+        }
+        create_wal_directory(&root)?;
+        let root_owner = Journal::lock(root.clone())?;
+        let mut journals = reconcile(&root, desired, sinks)?;
+        let mut outputs = Vec::with_capacity(sinks.len());
+        for sink in sinks {
+            let (journal, recovery) = journals
+                .remove(&sink.id)
+                .context("missing owned sink journal")?;
+            let options = WalOptions {
+                dir: journal.dir().to_owned(),
+                segment_bytes,
+                queue_capacity,
+                max_bytes: sink.wal_max_bytes,
+            };
+            outputs.push(Wal::recover(options, journal, recovery)?);
+        }
+        Ok(Self {
+            outputs,
+            _root: root_owner,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
+enum ReplayIdentity {
+    Influx {
+        endpoint: String,
+        org: String,
+        payload_version: u32,
+        precision: String,
+    },
+}
+
+impl TryFrom<&SinkBackend> for ReplayIdentity {
+    type Error = anyhow::Error;
+
+    fn try_from(backend: &SinkBackend) -> Result<Self> {
+        match backend {
+            SinkBackend::Influx { url, org, .. } => {
+                validate_influx_url(url)?;
+                Ok(Self::Influx {
+                    endpoint: url.as_str().trim_end_matches('/').to_owned(),
+                    org: org.clone(),
+                    payload_version: 1,
+                    precision: "ms".to_owned(),
+                })
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Inventory {
+    version: u32,
+    owners: BTreeMap<String, ReplayIdentity>,
+    retiring: BTreeSet<String>,
+}
+
+fn reconcile(
+    root: &Path,
+    desired: BTreeMap<String, ReplayIdentity>,
+    sinks: &[NamedSink],
+) -> Result<BTreeMap<String, (Journal, Recovery)>> {
+    let inventory_path = root.join(INVENTORY);
+    let present = metadata(&inventory_path)?.is_some();
+    let mut existing = read_inventory(&inventory_path)?;
+    let mut dirs = BTreeSet::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF-8 entry in output root"))?;
+        let kind = entry.file_type()?;
+        if kind.is_file()
+            && (matches!(name.as_str(), ROOT_LOCK | INVENTORY | INVENTORY_TMP)
+                || (present && MQTT_SUBSCRIPTIONS.contains(&name.as_str())))
+        {
+            continue;
+        }
+        if kind.is_file()
+            && (parse_segment_id(&name).is_some()
+                || matches!(name.as_str(), "commit.cursor" | "commit.cursor.tmp"))
+        {
+            bail!("pre-cutover flat output WAL; drain and stop the previous binary and select a separate output root");
+        }
+        if !kind.is_dir()
+            || metadata(&entry.path())?.is_some_and(|meta| meta.file_type().is_symlink())
+        {
+            bail!("unexpected entry in output root");
+        }
+        let owned = existing.owners.contains_key(&name);
+        if !owned && (!desired.contains_key(&name) || fs::read_dir(entry.path())?.next().is_some())
+        {
+            bail!("unowned output journal '{name}'");
+        }
+        if owned {
+            journal_files(&entry.path())?;
+        }
+        dirs.insert(name);
+    }
+    for (id, identity) in &existing.owners {
+        if existing.retiring.contains(id) {
+            continue;
+        }
+        if !dirs.contains(id) {
+            bail!("owned output journal '{id}' is missing");
+        }
+        if desired.get(id).is_some_and(|next| next != identity) {
+            bail!("replay identity changed for sink '{id}'; drain under the original configuration before removing it");
+        }
+    }
+
+    // Secure all existing journals before inspecting drained removals or starting any recovery.
+    let mut locks = BTreeMap::new();
+    for id in existing.owners.keys().filter(|id| dirs.contains(*id)) {
+        locks.insert(id.clone(), Journal::lock(root.join(id))?);
+    }
+    let mut plans = BTreeMap::new();
+    for sink in sinks {
+        if !existing.retiring.contains(&sink.id) {
+            if let Some(journal) = locks.remove(&sink.id) {
+                journal.check_capabilities()?;
+                let recovery = Wal::inspect(&journal, sink.wal_max_bytes, true)?;
+                plans.insert(sink.id.clone(), (journal, recovery));
+            }
+        }
+    }
+    let mut retirement = existing.retiring.clone();
+    for id in existing.owners.keys() {
+        if !desired.contains_key(id) && !retirement.contains(id) {
+            if !drained(&root.join(id))? {
+                bail!("cannot remove sink '{id}' with pending output; keep it configured to drain");
+            }
+            retirement.insert(id.clone());
+        }
+    }
+    let next = Inventory {
+        version: 1,
+        owners: desired,
+        retiring: BTreeSet::new(),
+    };
+    let next_data = inventory_bytes(&next)?;
+    if retirement != existing.retiring {
+        existing.retiring = retirement;
+        write_inventory(root, &inventory_bytes(&existing)?)?;
+    }
+    if !existing.retiring.is_empty() {
+        // A previous process may have replaced the inventory just before its directory sync.
+        sync_directory(root)?;
+    }
+    for id in &existing.retiring {
+        let dir = root.join(id);
+        drop(locks.remove(id));
+        if dirs.remove(id) {
+            for file in journal_files(&dir)? {
+                fs::remove_file(file)?;
+            }
+            sync_directory(&dir)?;
+            fs::remove_dir(&dir)?;
+            sync_directory(root)?;
+        }
+    }
+    if !existing.retiring.is_empty() {
+        existing
+            .owners
+            .retain(|id, _| !existing.retiring.contains(id));
+        existing.retiring.clear();
+        write_inventory(root, &inventory_bytes(&existing)?)?;
+    }
+
+    for id in next.owners.keys().filter(|id| !dirs.contains(*id)) {
+        fs::create_dir(root.join(id))?;
+    }
+    // Adopt only empty initialization remnants. Publish ownership before adding journal files.
+    sync_directory(root)?;
+    if !present || existing != next {
+        write_inventory(root, &next_data)?;
+    } else if metadata(&root.join(INVENTORY_TMP))?.is_some() {
+        fs::remove_file(root.join(INVENTORY_TMP))?;
+        sync_directory(root)?;
+    }
+    for sink in sinks {
+        if !plans.contains_key(&sink.id) {
+            let journal = Journal::open(root.join(&sink.id))?;
+            let recovery = Wal::inspect(&journal, sink.wal_max_bytes, true)?;
+            plans.insert(sink.id.clone(), (journal, recovery));
+        }
+    }
+    Ok(plans)
+}
+
+fn read_inventory(path: &Path) -> Result<Inventory> {
+    let Some(info) = metadata(path)? else {
+        return Ok(Inventory {
+            version: 1,
+            owners: BTreeMap::new(),
+            retiring: BTreeSet::new(),
+        });
+    };
+    if !info.is_file() || info.len() > INVENTORY_LIMIT as u64 {
+        bail!("invalid output inventory metadata");
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(INVENTORY_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > INVENTORY_LIMIT {
+        bail!("output inventory exceeds its size limit");
+    }
+    let saved: Inventory =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid output inventory"))?;
+    if saved.version != 1
+        || saved.owners.len() > MAX_SINKS
+        || saved.owners.keys().any(|id| !valid_sink_id(id))
+        || saved
+            .retiring
+            .iter()
+            .any(|id| !saved.owners.contains_key(id))
+    {
+        bail!("unsupported output inventory layout");
+    }
+    Ok(saved)
+}
+
+fn inventory_bytes(inventory: &Inventory) -> Result<Vec<u8>> {
+    let data = serde_json::to_vec(inventory)?;
+    if data.len() > INVENTORY_LIMIT {
+        bail!("output inventory exceeds its size limit");
+    }
+    Ok(data)
+}
+
+fn write_inventory(root: &Path, data: &[u8]) -> Result<()> {
+    let tmp = root.join(INVENTORY_TMP);
+    if metadata(&tmp)?.is_some() {
+        fs::remove_file(&tmp)?;
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp, root.join(INVENTORY))?;
+    sync_directory(root)?;
+    Ok(())
+}
+
+fn journal_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    fs::read_dir(dir)?
+        .map(|entry| {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().context("non-UTF-8 entry in sink journal")?;
+            let probe = name.starts_with(".journal-probe-")
+                && (name.ends_with(".tmp") || name.ends_with(".renamed"));
+            if !entry.file_type()?.is_file()
+                || !(matches!(name, ROOT_LOCK | "commit.cursor" | "commit.cursor.tmp")
+                    || parse_segment_id(name).is_some()
+                    || probe)
+            {
+                bail!("unexpected entry in sink journal");
+            }
+            Ok(entry.path())
+        })
+        .collect()
+}
+
+fn drained(dir: &Path) -> Result<bool> {
+    let segments = list_segments(dir)?;
+    let cursor = read_cursor(dir)?;
+    if let Some(cursor) = cursor {
+        if segments.binary_search(&cursor.segment_id).is_err() {
+            bail!("drained check found a cursor pointing to a missing segment");
+        }
+        validate_committed_offset(&segment_path(dir, cursor.segment_id), cursor.byte_offset)?;
+    }
+    for (index, id) in segments.iter().enumerate() {
+        if cursor.is_some_and(|pos| *id < pos.segment_id) {
+            continue;
+        }
+        let path = segment_path(dir, *id);
+        let tail = last_valid_offset(&path)?;
+        if index + 1 < segments.len() && tail != fs::metadata(&path)?.len() {
+            bail!("drained check found a torn sealed segment");
+        }
+        let committed = cursor
+            .filter(|pos| *id == pos.segment_id)
+            .map_or(0, |pos| pos.byte_offset);
+        if tail != committed {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(info) => Ok(Some(info)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn prospective_directory(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut existing = None;
+    for parent in absolute.ancestors() {
+        if let Some(info) = metadata(parent)? {
+            if !info.is_dir() {
+                bail!("journal path contains a symlink or a non-directory entry");
+            }
+            existing.get_or_insert(parent);
+        }
+    }
+    let existing = existing.context("journal directory has no existing ancestor")?;
+    let mut resolved = fs::canonicalize(existing)?;
+    for part in absolute.strip_prefix(existing)?.components() {
+        match part {
+            std::path::Component::Normal(name) => resolved.push(name),
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            _ => {}
+        }
+    }
+    Ok(resolved)
+}
+
+fn path_contains(parent: &Path, child: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let parent = parent.as_os_str().to_string_lossy().to_uppercase();
+        let child = child.as_os_str().to_string_lossy().to_uppercase();
+        Path::new(&child).starts_with(Path::new(&parent))
+    }
+    #[cfg(not(windows))]
+    {
+        child.starts_with(parent)
+    }
+}

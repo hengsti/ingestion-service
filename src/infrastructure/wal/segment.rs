@@ -33,7 +33,7 @@ pub(crate) fn sync_directory(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-pub(super) fn create_wal_directory(dir: &Path) -> Result<()> {
+pub(crate) fn create_wal_directory(dir: &Path) -> Result<()> {
     let mut missing_parents = Vec::new();
     let mut current = dir;
     loop {
@@ -84,8 +84,11 @@ pub fn parse_segment_id(name: &str) -> Option<u64> {
     }
 
     let suffix: &str = ".log";
-    name.strip_suffix(suffix)
-        .and_then(|s| s.parse::<u64>().ok())
+    let digits = name.strip_suffix(suffix)?;
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 pub fn list_segments(dir: &Path) -> Result<Vec<u64>> {

@@ -1,0 +1,263 @@
+use std::{env, fs, path::Path, process::Command, time::Duration};
+
+use anyhow::{Context, Result};
+use reqwest::Url;
+use smarthome_ingest::{
+    config::sinks::{NamedSink, SinkBackend},
+    infrastructure::{
+        output::OutputJournals,
+        wal::{cursor::read_cursor, segment::segment_path, types::WalEvent},
+    },
+};
+
+fn sink(id: &str, port: u16) -> NamedSink {
+    NamedSink {
+        id: id.into(),
+        wal_max_bytes: 8 * 1024 * 1024,
+        backend: SinkBackend::Influx {
+            url: Url::parse(&format!("http://localhost:{port}/")).unwrap(),
+            org: "fixture".into(),
+            token: String::from("fixture-token").into(),
+        },
+    }
+}
+
+async fn open(dir: &Path, sinks: &[NamedSink]) -> Result<OutputJournals> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let result = OutputJournals::open(
+            dir.join("outputs"),
+            dir.join("quarantine"),
+            sinks,
+            1024 * 1024,
+            2,
+        )
+        .await;
+        if !result
+            .as_ref()
+            .is_err_and(|error| format!("{error:#}").contains("exclusive journal lock"))
+            || tokio::time::Instant::now() >= deadline
+        {
+            return result;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn sample() -> WalEvent {
+    WalEvent {
+        topic: "fixture/sample".into(),
+        sink_target: Some("saved".into()),
+        ts_ms: 123,
+        payload: "sample reading=1i 123".into(),
+    }
+}
+
+#[tokio::test]
+async fn journals_have_independent_budgets_cursors_and_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let a = sink("a", 8086);
+    let mut b = sink("b", 9086);
+    b.wal_max_bytes *= 2;
+    let configs = [a, b];
+    let mut journals = open(dir.path(), &configs).await?;
+    for (index, (wal, _)) in journals.outputs.iter().enumerate() {
+        assert_eq!(wal.capacity_bytes().1, configs[index].wal_max_bytes);
+        wal.append_durable(sample()).await.unwrap();
+    }
+    let (_, reader) = &mut journals.outputs[0];
+    let entry = tokio::time::timeout(Duration::from_secs(2), reader.next())
+        .await??
+        .context("first record")?;
+    reader.commit(entry.offset_after).await?;
+    let root = dir.path().join("outputs");
+    assert_eq!(read_cursor(&root.join("a"))?, Some(entry.offset_after));
+    assert_eq!(read_cursor(&root.join("b"))?, None);
+    drop(journals);
+
+    let mut journals = open(dir.path(), &configs).await?;
+    let (_, reader) = &mut journals.outputs[1];
+    let replay = tokio::time::timeout(Duration::from_secs(2), reader.next())
+        .await??
+        .context("pending replay")?;
+    assert_eq!(replay.event.payload, sample().payload);
+    assert_eq!(replay.event.sink_target, sample().sink_target);
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_lock_blocks_a_second_process_with_disjoint_configuration() -> Result<()> {
+    const CHILD: &str = "INGEST_TEST_NAMED_JOURNALS_ROOT";
+    if let Some(dir) = env::var_os(CHILD) {
+        let error = open(Path::new(&dir), &[sink("b", 9086)])
+            .await
+            .err()
+            .context("root lock")?;
+        assert!(format!("{error:#}").contains("exclusive journal lock"));
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let _journals = open(dir.path(), &[sink("a", 8086)]).await?;
+    let child = Command::new(env::current_exe()?)
+        .args([
+            "--exact",
+            "root_lock_blocks_a_second_process_with_disjoint_configuration",
+        ])
+        .env(CHILD, dir.path())
+        .output()?;
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
+    assert!(!dir.path().join("outputs/b").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn refusal_preserves_torn_bytes_and_cursor_then_drained_removal_is_safe() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let a = sink("a", 8086);
+    let b = sink("b", 9086);
+    let mut journals = open(dir.path(), &[a.clone(), b.clone()]).await?;
+    journals.outputs[0]
+        .0
+        .append_durable(sample())
+        .await
+        .unwrap();
+    journals.outputs[1]
+        .0
+        .append_durable(sample())
+        .await
+        .unwrap();
+    let (_, reader) = &mut journals.outputs[0];
+    let entry = reader.next().await?.context("record before commit")?;
+    reader.commit(entry.offset_after).await?;
+    drop(journals);
+
+    let root = dir.path().join("outputs");
+    let log = segment_path(&root.join("a"), 1);
+    let mut bytes = fs::read(&log)?;
+    bytes.push(0);
+    fs::write(&log, &bytes)?;
+    let changed = open(dir.path(), &[a.clone(), sink("b", 1234)])
+        .await
+        .err()
+        .context("changed identity should fail")?;
+    assert!(format!("{changed:#}").contains("replay identity changed"));
+    let pending = open(dir.path(), &[a.clone()])
+        .await
+        .err()
+        .context("pending removal should fail")?;
+    assert!(format!("{pending:#}").contains("pending output"));
+    assert_eq!(fs::read(&log)?, bytes);
+    assert_eq!(read_cursor(&root.join("a"))?, Some(entry.offset_after));
+
+    let cursor = root.join("b/commit.cursor");
+    fs::write(&cursor, [9; 16])?;
+    let corrupt = open(dir.path(), &[a, b.clone()])
+        .await
+        .err()
+        .context("corrupt cursor should fail")?;
+    assert!(format!("{corrupt:#}").contains("cursor points to a missing segment"));
+    assert_eq!(fs::read(&log)?, bytes);
+    assert_eq!(fs::read(&cursor)?, [9; 16]);
+    fs::remove_file(cursor)?;
+
+    let mut rotated = b;
+    let SinkBackend::Influx { token, .. } = &mut rotated.backend;
+    *token = String::from("rotated-fixture-token").into();
+    drop(open(dir.path(), &[rotated]).await?);
+    assert!(!root.join("a").exists());
+    let inventory = fs::read_to_string(root.join("sinks.inventory.json"))?;
+    assert!(!inventory.contains("fixture-token"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn flat_roots_and_incomplete_inventory_are_rejected_without_recovery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("outputs");
+    fs::create_dir(&root)?;
+    let flat = segment_path(&root, 1);
+    fs::write(&flat, [0, 0, 0])?;
+    let err = open(dir.path(), &[sink("a", 8086)])
+        .await
+        .err()
+        .context("old output layout")?;
+    assert!(format!("{err:#}").contains("previous binary"));
+    assert_eq!(fs::read(&flat)?, [0, 0, 0]);
+    fs::remove_file(flat)?;
+
+    fs::create_dir(root.join("a"))?;
+    fs::write(root.join("sinks.inventory.json.tmp"), b"partial")?;
+    drop(open(dir.path(), &[sink("a", 8086)]).await?);
+    assert!(!root.join("sinks.inventory.json.tmp").exists());
+    let a = root.join("a");
+    let saved = dir.path().join("saved");
+    fs::rename(&a, &saved)?;
+    assert!(open(dir.path(), &[sink("a", 8086)]).await.is_err());
+    assert!(!a.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retirement_marker_recovers_a_partially_removed_or_missing_directory() -> Result<()> {
+    for remove_directory in [false, true] {
+        let dir = tempfile::tempdir()?;
+        drop(open(dir.path(), &[sink("a", 8086)]).await?);
+        let root = dir.path().join("outputs");
+        let inventory = root.join("sinks.inventory.json");
+        let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&inventory)?)?;
+        saved["retiring"] = serde_json::json!(["a"]);
+        fs::write(&inventory, serde_json::to_vec(&saved)?)?;
+        fs::remove_file(root.join("a/.journal.lock"))?;
+        if remove_directory {
+            for entry in fs::read_dir(root.join("a"))? {
+                fs::remove_file(entry?.path())?;
+            }
+            fs::remove_dir(root.join("a"))?;
+        }
+        open(dir.path(), &[sink("b", 9086)]).await?;
+        assert!(!root.join("a").exists());
+        let final_inventory: serde_json::Value = serde_json::from_slice(&fs::read(inventory)?)?;
+        assert_eq!(final_inventory["retiring"], serde_json::json!([]));
+        assert!(final_inventory["owners"]["a"].is_null());
+        assert!(final_inventory["owners"]["b"].is_object());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_nested_quarantine_and_nonempty_orphan_journal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let output = dir.path().join("outputs");
+    let sinks = [sink("a", 8086)];
+    assert!(OutputJournals::open(
+        output.clone(),
+        output.join("quarantine"),
+        &sinks,
+        1024 * 1024,
+        2
+    )
+    .await
+    .is_err());
+    assert!(!output.exists());
+    fs::create_dir_all(output.join("a"))?;
+    let orphan = segment_path(&output.join("a"), 1);
+    fs::write(&orphan, [0, 0, 0])?;
+    assert!(open(dir.path(), &sinks).await.is_err());
+    assert_eq!(fs::read(orphan)?, [0, 0, 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retirement_preserves_unrecognized_files_in_owned_journals() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    drop(open(dir.path(), &[sink("a", 8086)]).await?);
+    let unrecognized = dir.path().join("outputs/a/+0000000000000000001.log");
+    fs::write(&unrecognized, b"preserve")?;
+    assert!(open(dir.path(), &[sink("b", 9086)]).await.is_err());
+    assert_eq!(fs::read(unrecognized)?, b"preserve");
+    Ok(())
+}

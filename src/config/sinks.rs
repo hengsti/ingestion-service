@@ -60,6 +60,19 @@ pub(crate) fn valid_sink_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
+pub(crate) fn validate_influx_url(url: &Url) -> Result<()> {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("Influx URL must be an HTTP(S) endpoint without credentials, query, or fragment");
+    }
+    Ok(())
+}
+
 impl SinkBackend {
     pub(crate) fn validate_binding(&self, route: &routes::RouteConfig, target: &str) -> Result<()> {
         match self {
@@ -132,13 +145,8 @@ fn load(
             capacity::validate_limit("wal_max_bytes", sink.wal_max_bytes, segment_bytes)
                 .with_context(|| format!("sink '{}'", sink.id))?;
             let mut url = Url::parse(&sink.url).context("invalid Influx URL")?;
-            if !matches!(url.scheme(), "http" | "https")
-                || !url.has_host()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-                || sink.url.split_once("://").is_some_and(|(_, rest)| {
+            validate_influx_url(&url)?;
+            if sink.url.split_once("://").is_some_and(|(_, rest)| {
                     rest.split(['/', '?', '#']).next().is_some_and(|authority| authority.contains('@'))
                 })
             {

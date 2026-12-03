@@ -1,5 +1,33 @@
 # WAL and Reliability
 
+## Named output journal ownership
+
+The multi-sink runtime uses a dedicated `WAL_DIR` with one journal per configured
+sink ID. Every journal has an independent byte budget and commit cursor.
+`QUARANTINE_DIR` must be separate and outside the output root. Startup locks the
+root, checks all journal owners and directory entries, and acquires the owned
+journal locks before recovery can change a segment or cursor.
+
+The root's versioned inventory pins the backend, normalized endpoint, namespace,
+and replay format. Rotate credentials independently of the inventory. Keep an
+unused sink in the configuration until its journal drains under its original
+identity. After it drains, stop the service and remove the sink from the
+configuration before restarting. An existing sink ID with a changed replay
+identity is rejected. To reuse that ID, complete its drained removal first.
+
+New sink directories are created and synced while empty, then the inventory is
+synced before journal initialization. Restart can adopt an empty directory for a
+configured sink if the previous startup stopped during creation. A missing owned
+directory or a nonempty directory without an owner causes refusal. Drained
+removal first records a durable retirement marker, then removes that journal's
+files and syncs its removal before clearing the marker. Restart resumes an
+interrupted retirement. Only the committed inventory is authoritative.
+
+For the cutover, drain and stop the previous binary with its original configuration,
+verify the cursor has reached the durable head, and preserve its storage and
+configuration. Use a separate output root for the candidate. A flat pre-cutover
+output WAL is rejected.
+
 The WAL is the service boundary between ingestion and output-sink availability. It lets ingestion continue while the active sink is unavailable, subject to local disk capacity and bounded input queues.
 
 ## Data Stored
