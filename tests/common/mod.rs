@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,15 +9,19 @@ use rumqttc::{AsyncClient, MqttOptions};
 use tempfile::TempDir;
 
 use smarthome_ingest::{
-    config::routes,
+    config::{
+        routes,
+        sinks::{NamedSink, SinkBackend},
+    },
     infrastructure::{
         cache::state::CacheState,
-        operations::{ForwarderState, Operations},
+        operations::{ForwarderState, Operations, OutputOperation},
         quarantine::Quarantine,
         router::RouteSet,
-        sink::{influx::InfluxEncoder, Encoder},
+        sink::{influx::InfluxEncoder, Encoder, Sink},
         source::{mqtt::MqttDlqPublisher, DlqPublisher},
         wal::{
+            forwarder::run_forwarder,
             subscription::WalSubscription,
             types::{WalEvent, WalOptions},
             wal::Wal,
@@ -42,7 +48,17 @@ pub fn http_operations(
     forwarder
         .liveness_handle()
         .store(forwarder_alive, std::sync::atomic::Ordering::Relaxed);
-    let operations = Arc::new(Operations::new(ready, forwarder, wal, quarantine));
+    let operations = Arc::new(Operations::new(
+        ready,
+        vec![OutputOperation::new(
+            Arc::from("history"),
+            "influx",
+            true,
+            forwarder,
+            wal,
+        )],
+        quarantine,
+    ));
     operations.update_admission(1, 1, 0);
     operations
 }
@@ -84,38 +100,55 @@ pub fn influx_encoder() -> Arc<dyn Encoder> {
     Arc::new(InfluxEncoder)
 }
 
-/// Writes the shipped routes' v1 counterpart with its schemas for compatibility tests.
-pub fn write_v1_shipped_bundle(directory: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
-    let schemas = directory.join("schemas");
-    std::fs::create_dir_all(&schemas)?;
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/schemas");
-    for (family, filenames) in [
-        (
-            "esp32-bme680",
-            &[
-                "base.schema.json",
-                "sensor.schema.json",
-                "sensor.output.schema.json",
-                "status.schema.json",
-                "status.output.schema.json",
-            ][..],
-        ),
-        (
-            "aqara",
-            &["aqara-p100.schema.json", "aqara-p100.output.schema.json"][..],
-        ),
-        (
-            "shelly",
-            &["shelly-plug.schema.json", "shelly-plug.output.schema.json"][..],
-        ),
-    ] {
-        for filename in filenames {
-            std::fs::copy(source.join(family).join(filename), schemas.join(filename))?;
-        }
+pub fn compile_routes(bundle: routes::RouteBundle, dlq_topic: &str) -> anyhow::Result<RouteSet> {
+    let sink_ids: BTreeSet<_> = bundle
+        .routes
+        .iter()
+        .flat_map(|route| route.outputs.iter().map(|output| output.sink.clone()))
+        .collect();
+    let url = reqwest::Url::parse("http://localhost:8086")?;
+    let sinks: Vec<_> = sink_ids
+        .into_iter()
+        .map(|id| NamedSink {
+            id,
+            wal_max_bytes: 16 * 1024 * 1024,
+            backend: SinkBackend::Influx {
+                url: url.clone(),
+                org: "fixture".to_owned(),
+                token: "fixture-token".to_owned().into(),
+            },
+        })
+        .collect();
+    RouteSet::compile(bundle, dlq_topic, &sinks)
+}
+
+pub fn run_forwarder_for_test(
+    sub: WalSubscription,
+    sink: Arc<dyn Sink>,
+    batch_size: usize,
+    flush_interval_ms: u64,
+    wal: &Wal,
+) -> impl Future<Output = anyhow::Result<()>> + Send + 'static {
+    let output = OutputOperation::new(
+        Arc::from("test"),
+        "influx",
+        true,
+        sub.forwarder_state(),
+        wal.capacity_handle(),
+    );
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    async move {
+        let _shutdown_tx = shutdown_tx;
+        run_forwarder(
+            sub,
+            sink,
+            batch_size,
+            flush_interval_ms,
+            output,
+            shutdown_rx,
+        )
+        .await
     }
-    let path = directory.join("routes.json");
-    std::fs::write(&path, include_str!("../fixtures/routes/shipped-v1.json"))?;
-    Ok(path)
 }
 
 /// Builds the full ingest pipeline persisting to a temporary WAL.
@@ -125,10 +158,9 @@ pub fn write_v1_shipped_bundle(directory: &std::path::Path) -> anyhow::Result<st
 pub async fn build_pipeline() -> (PipelineRunner, WalSubscription, CacheState, TempDir) {
     let routes_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/routes.json");
     let routes = Arc::new(
-        RouteSet::compile(
+        compile_routes(
             routes::load(routes_path).expect("load configured routes"),
             "smarthome/_dlq/ingest",
-            "test_bucket",
         )
         .expect("compile configured routes"),
     );

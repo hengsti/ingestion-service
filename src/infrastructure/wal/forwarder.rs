@@ -1,16 +1,18 @@
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
-use metrics::{counter, gauge, histogram};
+use anyhow::{ensure, Result};
+use metrics::{counter, histogram};
+use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tracing::{error, warn};
 
-use crate::infrastructure::operations::{ForwarderState, SinkState};
+use crate::infrastructure::operations::{OutputOperation, SinkState};
 use crate::infrastructure::sink::{Sink, SinkError};
+use crate::infrastructure::wal::codec::wal_record_frame_size_with_target;
 use crate::infrastructure::wal::subscription::WalSubscription;
-use crate::infrastructure::wal::types::{WalEntry, WalEvent};
+use crate::infrastructure::wal::types::{WalEntry, WalEvent, WalOffset};
 
 /// Upper bound on the exponential retry backoff while a sink failure
 /// persists. Keeps the hold-and-retry loop from sleeping unbounded.
@@ -20,7 +22,38 @@ const RETRY_BACKOFF_CAP_MS: u64 = 5_000;
 /// doesn't delay recovery from a brief outage.
 const RETRY_BACKOFF_START_CAP_MS: u64 = 1_000;
 const RETRY_OUTAGE_DURATION_METRIC: &str = "wal_forwarder_retry_outage_seconds";
-const RETRY_OUTAGE_ACTIVE_METRIC: &str = "wal_forwarder_retry_outage_active";
+const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RECORD_CHARGE: usize = 2
+    * crate::infrastructure::wal::codec::MAX_WAL_RECORD_PAYLOAD_BYTES
+    + 4
+    + std::mem::size_of::<WalEvent>()
+    + 1;
+const _: () = assert!(MAX_RECORD_CHARGE <= MAX_BATCH_BYTES);
+
+#[derive(Default)]
+struct PendingBatch {
+    events: Vec<WalEvent>,
+    through: Option<WalOffset>,
+    charged_bytes: usize,
+}
+
+impl PendingBatch {
+    fn charge(event: &WalEvent) -> Result<usize> {
+        let frame = wal_record_frame_size_with_target(
+            event.topic.len(),
+            event.payload.len(),
+            event.sink_target.as_deref(),
+        )?;
+        // Include the owned event's metadata and its contribution to the HTTP body.
+        Ok(frame + std::mem::size_of::<WalEvent>() + event.payload.len() + 1)
+    }
+
+    fn push(&mut self, entry: WalEntry, charge: usize) {
+        self.charged_bytes += charge;
+        self.through = Some(entry.offset_after);
+        self.events.push(entry.event);
+    }
+}
 
 fn initial_backoff_ms(flush_interval_ms: u64) -> u64 {
     flush_interval_ms.clamp(1, RETRY_BACKOFF_START_CAP_MS)
@@ -29,8 +62,10 @@ fn initial_backoff_ms(flush_interval_ms: u64) -> u64 {
 /// Drains the WAL subscription, batches entries, writes them to `sink`, and
 /// advances the WAL cursor only after a successful flush.
 ///
-/// A flush is triggered when either the batch reaches `batch_size` or the
-/// `flush_interval_ms` ticker fires with a non-empty batch. The loop exits
+/// Batches have a positive record limit and a 4 MiB charge for framed events,
+/// metadata and the request body. One decoded lookahead can wait for an
+/// incompatible or full batch. A ticker and a shutdown signal flush partial batches.
+/// The loop exits
 /// cleanly when the subscription is closed (`next()` returns `Ok(None)`).
 ///
 /// On any sink failure the batch is held and retried with bounded backoff
@@ -39,7 +74,8 @@ fn initial_backoff_ms(flush_interval_ms: u64) -> u64 {
 /// a flush is in flight.
 ///
 /// # Errors
-/// Returns an error on WAL read failure without committing the affected batch.
+/// Returns an error on invalid batch limits or WAL read failure without committing
+/// the affected batch.
 /// Sink failures are handled in-loop with bounded backoff, and cursor commit
 /// failures are retried in-loop until durable.
 pub async fn run_forwarder(
@@ -47,65 +83,100 @@ pub async fn run_forwarder(
     sink: Arc<dyn Sink>,
     batch_size: usize,
     flush_interval_ms: u64,
+    output: OutputOperation,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let state = sub.forwarder_state();
-    state.alive.store(true, Ordering::Relaxed);
-    let _liveness = ForwarderLiveness(state.clone());
-    let mut batch: Vec<WalEntry> = Vec::with_capacity(batch_size);
+    ensure!(
+        batch_size > 0 && flush_interval_ms > 0,
+        "forwarder limits must be positive"
+    );
+    let state = &output.forwarder;
+    let alive = state.liveness_handle();
+    alive.store(true, Ordering::Relaxed);
+    let _liveness = ForwarderLiveness(alive);
+    let mut batch = PendingBatch::default();
     let mut ticker = tokio::time::interval(Duration::from_millis(flush_interval_ms));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut draining = *shutdown.borrow();
+    let mut watch_shutdown = !draining;
 
     loop {
-        tokio::select! {
+        let has_data = tokio::select! {
             biased;
+            signal = async {
+                shutdown
+                    .wait_for(|requested| *requested)
+                    .await
+                    .map(|requested| *requested)
+            }, if watch_shutdown => {
+                watch_shutdown = false;
+                draining = signal.unwrap_or(false);
+                if draining && !batch.events.is_empty() {
+                    flush(&sink, &mut batch, &mut sub, flush_interval_ms, &output).await?;
+                }
+                continue;
+            }
             _ = ticker.tick() => {
-                if !batch.is_empty() {
-                    flush(&sink, &mut batch, &mut sub, flush_interval_ms).await?;
+                if !batch.events.is_empty() {
+                    flush(&sink, &mut batch, &mut sub, flush_interval_ms, &output).await?;
                 }
+                continue;
             }
-            maybe = sub.next() => {
-                let maybe = match maybe {
-                    Ok(maybe) => maybe,
-                    Err(error) => {
-                        state.read_failed.store(true, Ordering::Relaxed);
-                        return Err(error);
-                    }
-                };
-                match maybe {
-                    Some(entry) => {
-                        if batch.first().is_some_and(|first| first.event.sink_target != entry.event.sink_target) {
-                            flush(&sink, &mut batch, &mut sub, flush_interval_ms).await?;
-                        }
-                        if batch.is_empty() {
-                            state.set_oldest_pending(entry.event.ts_ms);
-                            state.batch_pending.store(true, Ordering::Relaxed);
-                        }
-                        batch.push(entry);
-                        if batch.len() >= batch_size {
-                            flush(&sink, &mut batch, &mut sub, flush_interval_ms).await?;
-                        }
-                    }
-                    None => {
-                        // WAL closed (writer gone): flush whatever is still
-                        // buffered so the final partial batch is persisted and
-                        // committed, then exit. Without this the last batch would
-                        // be silently dropped on shutdown.
-                        if !batch.is_empty() {
-                            flush(&sink, &mut batch, &mut sub, flush_interval_ms).await?;
-                        }
-                        return Ok(());
-                    }
+            ready = sub.wait_or_advance() => ready,
+        };
+        // Only the notification is cancellable. Repeated timer ticks cannot
+        // abandon blocking decodes with their buffers still in flight.
+        let next = if has_data {
+            sub.next_until(sub.durable_head()).await
+        } else {
+            sub.next().await
+        };
+        let entry = match next {
+            Ok(Some(entry)) => entry,
+            Ok(None) if has_data => {
+                if draining && !batch.events.is_empty() {
+                    flush(&sink, &mut batch, &mut sub, flush_interval_ms, &output).await?;
                 }
+                continue;
             }
+            Ok(None) => {
+                if !batch.events.is_empty() {
+                    flush(&sink, &mut batch, &mut sub, flush_interval_ms, &output).await?;
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                state.read_failed.store(true, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
+        let charge = PendingBatch::charge(&entry.event)?;
+        if batch.events.first().is_some_and(|first| {
+            first.sink_target != entry.event.sink_target
+                || batch.charged_bytes + charge > MAX_BATCH_BYTES
+        }) {
+            flush(&sink, &mut batch, &mut sub, flush_interval_ms, &output).await?;
+        }
+        if batch.events.is_empty() {
+            state.set_oldest_pending(entry.event.ts_ms);
+            state.batch_pending.store(true, Ordering::Relaxed);
+        }
+        let caught_up = entry.offset_after == sub.durable_head();
+        batch.push(entry, charge);
+        if (draining && caught_up)
+            || batch.events.len() >= batch_size
+            || batch.charged_bytes == MAX_BATCH_BYTES
+        {
+            flush(&sink, &mut batch, &mut sub, flush_interval_ms, &output).await?;
         }
     }
 }
 
-struct ForwarderLiveness(Arc<ForwarderState>);
+struct ForwarderLiveness(Arc<AtomicBool>);
 
 impl Drop for ForwarderLiveness {
     fn drop(&mut self) {
-        self.0.alive.store(false, Ordering::Relaxed);
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 
@@ -119,37 +190,29 @@ impl Drop for ForwarderLiveness {
 ///   until durable before accepting more WAL.
 async fn flush(
     sink: &Arc<dyn Sink>,
-    batch: &mut Vec<WalEntry>,
+    batch: &mut PendingBatch,
     sub: &mut WalSubscription,
     flush_interval_ms: u64,
+    output: &OutputOperation,
 ) -> Result<()> {
-    let state = sub.forwarder_state();
-    let highest = batch
-        .last()
-        .expect("flush called with a non-empty batch")
-        .offset_after;
-    let count = batch.len() as u64;
-
-    // Move events out of the batch instead of deep-cloning each one (String
-    // topic + message). `events` is owned for the whole retry loop and
-    // `highest`/`count` are captured above, so the drained `batch` is never
-    // needed again. The Vec's capacity is retained for the next flush.
-    let events: Vec<WalEvent> = batch.drain(..).map(|e| e.event).collect();
+    let state = &output.forwarder;
+    let highest = batch.through.expect("flush called with a non-empty batch");
+    let count = batch.events.len() as u64;
 
     let mut backoff_ms = initial_backoff_ms(flush_interval_ms);
     let mut outage_started_at: Option<Instant> = None;
     loop {
         #[cfg(all(feature = "integration-test-hooks", debug_assertions))]
         crate::test_hooks::barrier("before_sink").await?;
-        match sink.write(&events).await {
+        match sink.write(&batch.events).await {
             Ok(()) => {
                 state.set_sink(SinkState::Healthy);
                 if let Some(started_at) = outage_started_at.take() {
                     histogram!(RETRY_OUTAGE_DURATION_METRIC)
                         .record(started_at.elapsed().as_secs_f64());
-                    gauge!(RETRY_OUTAGE_ACTIVE_METRIC).set(0.0);
                 }
                 counter!("wal_forwarder_delivered_total").increment(count);
+                counter!("ingest_output_delivered_total", "sink" => output.id.clone(), "backend" => output.backend).increment(count);
                 break;
             }
             Err(sink_error) => {
@@ -162,13 +225,11 @@ async fn flush(
                 } else {
                     SinkState::Retrying
                 });
-                if outage_started_at.is_none() {
-                    outage_started_at = Some(Instant::now());
-                    gauge!(RETRY_OUTAGE_ACTIVE_METRIC).set(1.0);
-                }
+                outage_started_at.get_or_insert_with(Instant::now);
                 if permanent {
                     error!(
                         error = %e,
+                        sink = %output.id,
                         count,
                         backoff_ms,
                         "permanent sink failure; retaining batch until repaired"
@@ -176,12 +237,14 @@ async fn flush(
                 } else {
                     warn!(
                         error = %e,
+                        sink = %output.id,
                         count,
                         backoff_ms,
                         "retryable sink failure; holding batch, will retry"
                     );
                 }
                 counter!("wal_forwarder_retry_total").increment(1);
+                counter!("ingest_output_retry_total", "sink" => output.id.clone(), "backend" => output.backend).increment(1);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 backoff_ms = (backoff_ms * 2).min(RETRY_BACKOFF_CAP_MS);
             }
@@ -196,6 +259,7 @@ async fn flush(
         match sub.commit(highest).await {
             Ok(()) => {
                 counter!("wal_forwarder_committed_total").increment(count);
+                counter!("ingest_output_committed_total", "sink" => output.id.clone(), "backend" => output.backend).increment(count);
                 state.commit_retrying.store(false, Ordering::Relaxed);
                 state.batch_pending.store(false, Ordering::Relaxed);
                 if highest == sub.durable_head() {
@@ -207,18 +271,22 @@ async fn flush(
                 state.commit_retrying.store(true, Ordering::Relaxed);
                 warn!(
                     error = %e,
+                    sink = %output.id,
                     count,
                     backoff_ms = commit_backoff_ms,
                     "WAL cursor commit failed after sink write; retrying"
                 );
                 counter!("wal_forwarder_commit_retry_total").increment(1);
+                counter!("ingest_output_commit_retry_total", "sink" => output.id.clone(), "backend" => output.backend).increment(1);
                 tokio::time::sleep(Duration::from_millis(commit_backoff_ms)).await;
                 commit_backoff_ms = (commit_backoff_ms * 2).min(RETRY_BACKOFF_CAP_MS);
             }
         }
     }
 
-    batch.clear();
+    batch.events.clear();
+    batch.through = None;
+    batch.charged_bytes = 0;
     Ok(())
 }
 
@@ -239,6 +307,7 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::infrastructure::wal::cursor::read_cursor;
+    use crate::infrastructure::wal::subscription::WalSubscription;
     use crate::infrastructure::wal::test_support::sample_event;
     use crate::infrastructure::wal::types::{WalOffset, WalOptions};
     use crate::infrastructure::wal::wal::Wal;
@@ -313,17 +382,50 @@ mod tests {
         }
     }
 
-    async fn drain(sub: &mut WalSubscription, n: usize) -> Vec<WalEntry> {
-        let mut out = Vec::with_capacity(n);
+    fn test_output(wal: &Wal, sub: &WalSubscription) -> OutputOperation {
+        OutputOperation::new(
+            Arc::from("test"),
+            "influx",
+            true,
+            sub.forwarder_state(),
+            wal.capacity_handle(),
+        )
+    }
+
+    fn run_test_forwarder(
+        sub: WalSubscription,
+        sink: Arc<dyn Sink>,
+        batch_size: usize,
+        flush_interval_ms: u64,
+        output: OutputOperation,
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        async move {
+            let _shutdown_tx = shutdown_tx;
+            run_forwarder(
+                sub,
+                sink,
+                batch_size,
+                flush_interval_ms,
+                output,
+                shutdown_rx,
+            )
+            .await
+        }
+    }
+
+    async fn drain(sub: &mut WalSubscription, n: usize) -> PendingBatch {
+        let mut batch = PendingBatch::default();
         for _ in 0..n {
             let entry = tokio::time::timeout(Duration::from_millis(500), sub.next())
                 .await
                 .expect("timed out draining")
                 .expect("WAL subscription failed")
                 .expect("subscription closed early");
-            out.push(entry);
+            let charge = PendingBatch::charge(&entry.event).expect("sample event fits a batch");
+            batch.push(entry, charge);
         }
-        out
+        batch
     }
 
     #[tokio::test]
@@ -347,7 +449,8 @@ mod tests {
         };
         let mock = Arc::new(MockSink::new((0..100).map(|_| Resp::Retry).collect()));
         let sink: Arc<dyn Sink> = mock.clone();
-        let forwarder = tokio::spawn(run_forwarder(sub, sink, 1, 10));
+        let output = test_output(&wal, &sub);
+        let forwarder = tokio::spawn(run_test_forwarder(sub, sink, 1, 10, output));
 
         tokio::time::timeout(Duration::from_secs(2), async {
             while mock.call_count() == 0 {
@@ -390,20 +493,24 @@ mod tests {
         tokio::task::yield_now().await;
 
         let mut batch = drain(&mut sub, 2).await;
-        let highest = batch.last().unwrap().offset_after;
+        let highest = batch.through.expect("batch has an offset");
 
         let expected_payloads: Vec<String> = batch
+            .events
             .iter()
-            .map(|entry| entry.event.payload.clone())
+            .map(|event| event.payload.clone())
             .collect();
         let mock = Arc::new(MockSink::new(vec![Resp::Retry, Resp::Ok]).with_cursor_dir(dir.path()));
         let sink: Arc<dyn Sink> = mock.clone();
+        let output = test_output(&wal, &sub);
 
         // Small interval keeps the retry backoff sleep negligible.
-        flush(&sink, &mut batch, &mut sub, 1).await.unwrap();
+        flush(&sink, &mut batch, &mut sub, 1, &output)
+            .await
+            .unwrap();
 
         assert_eq!(mock.call_count(), 2, "batch should be retried then succeed");
-        assert!(batch.is_empty(), "batch cleared after success");
+        assert!(batch.events.is_empty(), "batch cleared after success");
         assert_eq!(
             *mock.batches.lock().unwrap(),
             vec![expected_payloads.clone(), expected_payloads],
@@ -430,15 +537,19 @@ mod tests {
         tokio::task::yield_now().await;
 
         let mut batch = drain(&mut sub, 2).await;
-        let highest = batch.last().unwrap().offset_after;
+        let highest = batch.through.expect("batch has an offset");
         let expected_payloads: Vec<String> = batch
+            .events
             .iter()
-            .map(|entry| entry.event.payload.clone())
+            .map(|event| event.payload.clone())
             .collect();
         let mock = Arc::new(MockSink::new(vec![Resp::Perm, Resp::Ok]).with_cursor_dir(dir.path()));
         let sink: Arc<dyn Sink> = mock.clone();
+        let output = test_output(&wal, &sub);
 
-        flush(&sink, &mut batch, &mut sub, 1).await.unwrap();
+        flush(&sink, &mut batch, &mut sub, 1, &output)
+            .await
+            .unwrap();
 
         assert_eq!(mock.call_count(), 2, "permanent failure must be retried");
         assert_eq!(
@@ -457,12 +568,15 @@ mod tests {
         tokio::task::yield_now().await;
 
         let mut batch = drain(&mut sub, 1).await;
-        let highest = batch.last().unwrap().offset_after;
+        let highest = batch.through.expect("batch has an offset");
 
         let mock = Arc::new(MockSink::new(vec![Resp::Ok]));
         let sink: Arc<dyn Sink> = mock.clone();
+        let output = test_output(&wal, &sub);
 
-        flush(&sink, &mut batch, &mut sub, 1).await.unwrap();
+        flush(&sink, &mut batch, &mut sub, 1, &output)
+            .await
+            .unwrap();
 
         assert_eq!(mock.call_count(), 1);
         assert_eq!(read_cursor(dir.path()).unwrap(), Some(highest));
@@ -476,10 +590,11 @@ mod tests {
         assert!(wal.append_durable(sample_event(1)).await.is_ok());
         let mut batch = drain(&mut sub, 1).await;
         let state = sub.forwarder_state();
-        state.set_oldest_pending(batch[0].event.ts_ms);
+        state.set_oldest_pending(batch.events[0].ts_ms);
         let sink: Arc<dyn Sink> = Arc::new(MockSink::new(Vec::new()));
+        let output = test_output(&wal, &sub);
 
-        flush(&sink, &mut batch, &mut sub, 1).await?;
+        flush(&sink, &mut batch, &mut sub, 1, &output).await?;
 
         assert!(
             state.oldest_pending_age_seconds(chrono::Utc::now().timestamp_millis()) > 0.0,
@@ -503,10 +618,10 @@ mod tests {
             drop(sub);
             let (wal, sub) = Wal::open(opts(dir.path())).await?;
             let state = sub.forwarder_state();
+            let output = test_output(&wal, &sub);
             let operations = Operations::new(
                 Arc::new(AtomicBool::new(true)),
-                state.clone(),
-                wal.capacity_handle(),
+                vec![output.clone()],
                 wal.capacity_handle(),
             );
             operations.update_admission(1, 1, 0);
@@ -514,7 +629,7 @@ mod tests {
                 .map(|_| if permanent { Resp::Perm } else { Resp::Retry })
                 .collect();
             let mock = Arc::new(MockSink::new(responses));
-            let forwarder = tokio::spawn(run_forwarder(sub, mock.clone(), 1, 10));
+            let forwarder = tokio::spawn(run_test_forwarder(sub, mock.clone(), 1, 10, output));
 
             tokio::time::timeout(Duration::from_secs(2), async {
                 let expected = if permanent { "blocked" } else { "retrying" };
@@ -571,7 +686,8 @@ mod tests {
         let mock = Arc::new(MockSink::new(Vec::new()));
         let sink: Arc<dyn Sink> = mock.clone();
         let state = sub.forwarder_state();
-        let result = run_forwarder(sub, sink, 10, 60_000).await;
+        let output = test_output(&wal, &sub);
+        let result = run_forwarder(sub, sink, 10, 60_000, output, watch::channel(false).1).await;
 
         let error = result.expect_err("WAL read failures must stop the forwarder");
         assert!(state.read_failed.load(Ordering::Relaxed));
@@ -612,10 +728,11 @@ mod tests {
         tokio::task::yield_now().await;
 
         let mut batch = drain(&mut sub, 1).await;
-        let highest = batch.last().unwrap().offset_after;
+        let highest = batch.through.expect("batch has an offset");
 
         let mock = Arc::new(MockSink::new(vec![Resp::Ok]));
         let sink: Arc<dyn Sink> = mock.clone();
+        let output = test_output(&wal, &sub);
 
         fs::remove_dir_all(&dir_path).unwrap();
         let recreate_dir = dir_path.clone();
@@ -624,7 +741,9 @@ mod tests {
             fs::create_dir_all(recreate_dir).unwrap();
         });
 
-        flush(&sink, &mut batch, &mut sub, 5).await.unwrap();
+        flush(&sink, &mut batch, &mut sub, 5, &output)
+            .await
+            .unwrap();
 
         assert_eq!(
             mock.call_count(),
@@ -642,7 +761,8 @@ mod tests {
 
         let responses = (0..100).map(|_| Resp::Perm).collect();
         let sink: Arc<dyn Sink> = Arc::new(MockSink::new(responses));
-        let mut handle = tokio::spawn(run_forwarder(sub, sink, 1, 10));
+        let output = test_output(&wal, &sub);
+        let mut handle = tokio::spawn(run_test_forwarder(sub, sink, 1, 10, output));
         drop(wal);
 
         let completed = tokio::time::timeout(Duration::from_millis(100), &mut handle).await;
@@ -658,7 +778,7 @@ mod tests {
 
         let (_wal, mut replay_sub) = Wal::open(opts(dir.path())).await.unwrap();
         let replayed = drain(&mut replay_sub, 1).await;
-        assert_eq!(replayed[0].event.payload, sample_event(0).payload);
+        assert_eq!(replayed.events[0].payload, sample_event(0).payload);
     }
 
     #[test]
@@ -666,10 +786,6 @@ mod tests {
         assert_eq!(
             RETRY_OUTAGE_DURATION_METRIC,
             "wal_forwarder_retry_outage_seconds"
-        );
-        assert_eq!(
-            RETRY_OUTAGE_ACTIVE_METRIC,
-            "wal_forwarder_retry_outage_active"
         );
     }
 

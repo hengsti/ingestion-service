@@ -134,6 +134,8 @@ jobs:
       MQTT_PORT: "1883"
       MQTT_TOPIC_DLQ: smarthome/_dlq/ci
       INGEST_ROUTES_FILE: /app/config/routes.json
+      INGEST_OUTPUT_VOLUME: ingest-ci-output
+      # Historical revisions under workflow_call still render their original Compose contract.
       INFLUX_URL: http://ci:8086
       INFLUX_ORG: ci
       INFLUX_BUCKET: ci
@@ -147,16 +149,37 @@ jobs:
         with:
           ref: ${{ inputs.revision || github.sha }}
 
+      - name: Prepare synthetic sink credentials
+        shell: bash
+        run: |
+          if grep -Fq '${INGEST_SINK_ENV_FILE:' compose.yaml; then
+            sink_env=$(mktemp "${RUNNER_TEMP}/ingest-sink-ci.XXXXXX")
+            jq -r '.sinks[].token_env | select(test("^[A-Za-z_][A-Za-z0-9_]*$")) + "=synthetic-compose-ci-token"' config/sinks.json > "$sink_env"
+            echo "INGEST_SINK_ENV_FILE=$sink_env" >> "$GITHUB_ENV"
+          fi
+
       - name: Render compose.yaml
         run: docker compose -f compose.yaml config --quiet
 
       - name: Check env contract against src/config.rs
         shell: bash
         run: |
-          compose_keys=$(docker compose -f compose.yaml config --format json \
-            | jq -r '.services.ingest.environment | keys[]' | sort -u)
+          compose_environment=$(docker compose -f compose.yaml config --format json \
+            | jq -c '.services.ingest.environment')
+          compose_keys=$(jq -r 'keys[]' <<< "$compose_environment" | sort -u)
           code_keys=$(grep -oE 'env_var\("[A-Z_]+"\)' src/config.rs \
             | sed -E 's/env_var\("([A-Z_]+)"\)/\1/' | sort -u)
+          if [[ -n "${INGEST_SINK_ENV_FILE:-}" ]]; then
+            # Referenced credentials must be present in the service, including one-off preflight.
+            jq -e --slurpfile sinks config/sinks.json \
+              'all($sinks[0].sinks[].token_env; test("^[A-Za-z_][A-Za-z0-9_]*$"))' \
+              <<< "$compose_environment" >/dev/null
+            while IFS= read -r name; do
+              jq -e --arg name "$name" '.[$name] == "synthetic-compose-ci-token"' \
+                <<< "$compose_environment" >/dev/null
+            done < <(jq -r '.sinks[].token_env' config/sinks.json)
+            code_keys=$(printf '%s\n' "$code_keys" "$(jq -r '.sinks[].token_env' config/sinks.json)" | sort -u)
+          fi
           # Older revisions read MQTT_TOPIC_* by scanning the environment.
           unread_exemptions='RUST_LOG'
           if grep -Fq 'strip_prefixed(env::vars(), "MQTT_TOPIC_")' src/config.rs; then

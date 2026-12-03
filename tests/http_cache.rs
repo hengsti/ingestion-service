@@ -222,10 +222,24 @@ async fn test_operations_snapshot_has_only_bounded_operational_fields() -> anyho
     assert_eq!(json["sink"], "healthy");
     assert_eq!(json["ready"], true);
     let object = json.as_object().expect("operational snapshot object");
-    assert_eq!(object.len(), 19);
+    let sinks = object["sinks"]
+        .as_array()
+        .expect("per-sink operational snapshots");
+    assert_eq!(sinks.len(), 1);
+    assert_eq!(sinks[0]["id"], "history");
     assert!(object
+        .iter()
+        .filter(|(key, _)| key.as_str() != "sinks")
+        .all(|(_, value)| value.is_boolean() || value.is_number() || value == "healthy"));
+    assert!(sinks[0]
+        .as_object()
+        .expect("per-sink snapshot object")
         .values()
-        .all(|value| value.is_boolean() || value.is_number() || value == "healthy"));
+        .all(|value| value.is_boolean()
+            || value.is_number()
+            || value == "healthy"
+            || value == "history"
+            || value == "influx"));
     for forbidden in ["payload", "topic", "device_id", "token", "error"] {
         assert!(!object.contains_key(forbidden));
     }

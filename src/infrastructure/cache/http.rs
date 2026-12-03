@@ -171,7 +171,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
-    use crate::infrastructure::operations::ForwarderState;
+    use crate::infrastructure::operations::{ForwarderState, OutputOperation};
     use crate::infrastructure::wal::capacity::{
         self, Capacity, METADATA_RESERVE_BYTES, SEGMENT_ALLOWANCE_BYTES,
     };
@@ -228,8 +228,13 @@ mod tests {
         forwarder.alive.store(true, Ordering::Relaxed);
         let state = Arc::new(Operations::new(
             Arc::new(AtomicBool::new(true)),
-            forwarder,
-            wal,
+            vec![OutputOperation::new(
+                Arc::from("history"),
+                "influx",
+                true,
+                forwarder,
+                wal,
+            )],
             quarantine,
         ));
         state.update_admission(1, 1, 0);

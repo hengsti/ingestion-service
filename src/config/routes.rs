@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::messages::telemetry::validate_line_text;
@@ -22,11 +23,6 @@ pub struct RouteBundle {
 }
 
 #[derive(Deserialize)]
-struct BundleVersion {
-    version: u32,
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RouteManifest {
     version: u32,
@@ -37,8 +33,8 @@ struct RouteManifest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RouteFamily<B> {
-    routes: Vec<B>,
+struct RouteFamily {
+    routes: Vec<RouteBinding>,
     mapping: serde_json::Map<String, Value>,
 }
 
@@ -47,23 +43,17 @@ struct RouteFamily<B> {
 struct RouteBinding {
     id: String,
     topic: String,
-    #[serde(default, deserialize_with = "deserialize_sink_target")]
-    sink_target: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NamedRouteBinding {
-    id: String,
-    topic: String,
     outputs: Vec<OutputBinding>,
 }
 
-#[derive(Deserialize)]
+/// An explicit sink and destination pair on a route.
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct OutputBinding {
-    pub(crate) sink: String,
-    pub(crate) target: String,
+pub struct OutputBinding {
+    /// Configured sink ID.
+    pub sink: String,
+    /// Literal destination for this sink.
+    pub target: Arc<str>,
 }
 
 /// A single topic route and its payload-to-record mappings.
@@ -80,9 +70,8 @@ pub struct RouteConfig {
     pub device_id: DeviceIdSource,
     /// Influx measurement name.
     pub measurement: String,
-    /// Destination bucket; omitted routes inherit `INFLUX_BUCKET` at startup.
-    #[serde(default, deserialize_with = "deserialize_sink_target")]
-    pub sink_target: Option<String>,
+    /// Explicit sinks and destinations selected by this route.
+    pub outputs: Vec<OutputBinding>,
     /// Explicit tag mappings.
     #[serde(default)]
     pub tags: BTreeMap<String, TagValue>,
@@ -260,32 +249,16 @@ pub enum CalculationName {
 }
 
 impl RouteBundle {
-    fn validate(&mut self, bundle_path: &Path) -> Result<()> {
+    fn validate(&mut self, canonical_root: &Path) -> Result<()> {
         if self.routes.is_empty() {
             bail!("route bundle must contain at least one route");
         }
 
-        let bundle_dir = bundle_path.parent().unwrap_or_else(|| Path::new(""));
-        let canonical_root = if self.version >= 2 {
-            Some(fs::canonicalize(if bundle_dir.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                bundle_dir
-            })?)
-        } else {
-            None
-        };
         let mut ids = BTreeSet::new();
         for (index, route) in self.routes.iter_mut().enumerate() {
             route
-                .validate(bundle_dir)
+                .resolve_paths(canonical_root)
                 .with_context(|| format!("validating routes[{index}]"))?;
-            if let Some(root) = &canonical_root {
-                route.schema = contained_file(&route.schema, root, "schema")?;
-                if let Some(output_schema) = &mut route.output_schema {
-                    *output_schema = contained_file(output_schema, root, "output_schema")?;
-                }
-            }
             if !ids.insert(route.id.as_str()) {
                 bail!("duplicate route id '{}'", route.id);
             }
@@ -298,11 +271,11 @@ impl RouteBundle {
             if path.as_os_str().is_empty() {
                 bail!("schema_resources entry '{uri}' must have a nonempty file path");
             }
-            *path =
-                resolve_bundle_path(path, bundle_dir, &format!("schema_resources entry '{uri}'"))?;
-            if let Some(root) = &canonical_root {
-                *path = contained_file(path, root, "schema_resources")?;
-            }
+            *path = resolve_contained(
+                path,
+                canonical_root,
+                &format!("schema_resources entry '{uri}'"),
+            )?;
         }
 
         Ok(())
@@ -310,14 +283,10 @@ impl RouteBundle {
 }
 
 impl RouteConfig {
-    fn validate(&mut self, bundle_dir: &Path) -> Result<()> {
-        self.validate_static()?;
-        if let Some(target) = &self.sink_target {
-            validate_sink_target(target)?;
-        }
-        self.schema = resolve_bundle_path(&self.schema, bundle_dir, "schema")?;
+    fn resolve_paths(&mut self, canonical_root: &Path) -> Result<()> {
+        self.schema = resolve_contained(&self.schema, canonical_root, "schema")?;
         if let Some(output_schema) = &mut self.output_schema {
-            *output_schema = resolve_bundle_path(output_schema, bundle_dir, "output_schema")?;
+            *output_schema = resolve_contained(output_schema, canonical_root, "output_schema")?;
         }
 
         Ok(())
@@ -391,18 +360,10 @@ pub fn validate_sink_target(target: &str) -> Result<()> {
         || target.chars().any(char::is_control)
     {
         bail!(
-            "sink_target must be 1..255 bytes with no surrounding whitespace or control characters"
+            "output target must be 1..255 bytes with no surrounding whitespace or control characters"
         );
     }
     Ok(())
-}
-
-fn deserialize_sink_target<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer)
-        .map(Some)
-        .map_err(|_| serde::de::Error::custom("sink_target must be a bucket-name string"))
 }
 
 fn validate_device_id(source: &DeviceIdSource) -> Result<()> {
@@ -581,12 +542,14 @@ fn contained_file(path: &Path, root: &Path, label: &str) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn load_manifest<B: serde::de::DeserializeOwned>(
-    contents: &str,
-    path: &Path,
-    mut expand: impl FnMut(B) -> (String, String, Option<String>),
-) -> Result<RouteBundle> {
-    let manifest: RouteManifest = serde_json::from_str(contents)?;
+fn resolve_contained(path: &Path, root: &Path, label: &str) -> Result<PathBuf> {
+    contained_file(&resolve_bundle_path(path, root, label)?, root, label)
+}
+
+fn load_manifest(manifest: RouteManifest, path: &Path) -> Result<RouteBundle> {
+    if manifest.version != 3 {
+        bail!("named outputs require route manifest version 3 and explicit outputs; migrate INGEST_ROUTES_FILE and set INGEST_SINKS_FILE");
+    }
     if manifest.route_files.is_empty() {
         bail!("route_files must contain at least one file");
     }
@@ -598,14 +561,13 @@ fn load_manifest<B: serde::de::DeserializeOwned>(
     let mut files = BTreeSet::new();
     let mut routes = Vec::new();
     for (index, file) in manifest.route_files.iter().enumerate() {
-        let file = resolve_bundle_path(file, &root, "route_files")?;
-        let file = contained_file(&file, &root, "route_files")?;
+        let file = resolve_contained(file, &root, "route_files")?;
         if !files.insert(file.clone()) {
             bail!("duplicate route_files reference at index {index}");
         }
         let contents = fs::read_to_string(&file)
             .with_context(|| format!("reading route family '{}'", file.display()))?;
-        let family: RouteFamily<B> = serde_json::from_str(&contents)
+        let family: RouteFamily = serde_json::from_str(&contents)
             .with_context(|| format!("parsing route family '{}'", file.display()))?;
         if family.routes.is_empty() {
             bail!(
@@ -613,7 +575,7 @@ fn load_manifest<B: serde::de::DeserializeOwned>(
                 file.display()
             );
         }
-        for key in ["id", "topic", "sink_target", "outputs"] {
+        for key in ["id", "topic", "outputs"] {
             if family.mapping.contains_key(key) {
                 bail!(
                     "route family '{}' mapping must not define binding property '{key}'",
@@ -624,12 +586,9 @@ fn load_manifest<B: serde::de::DeserializeOwned>(
         for (index, binding) in family.routes.into_iter().enumerate() {
             // Only disjoint binding keys are added; RouteConfig owns the mapping contract.
             let mut route = family.mapping.clone();
-            let (id, topic, target) = expand(binding);
-            route.insert("id".into(), id.into());
-            route.insert("topic".into(), topic.into());
-            if let Some(target) = target {
-                route.insert("sink_target".into(), target.into());
-            }
+            route.insert("id".into(), binding.id.into());
+            route.insert("topic".into(), binding.topic.into());
+            route.insert("outputs".into(), serde_json::to_value(binding.outputs)?);
             let context = || format!("route family '{}' binding[{index}]", file.display());
             let route: RouteConfig =
                 serde_json::from_value(Value::Object(route)).with_context(context)?;
@@ -637,32 +596,18 @@ fn load_manifest<B: serde::de::DeserializeOwned>(
             routes.push(route);
         }
     }
-    Ok(RouteBundle {
+    let mut bundle = RouteBundle {
         version: manifest.version,
         routes,
         schema_resources: manifest.schema_resources,
-    })
+    };
+    bundle.validate(&root)?;
+    Ok(bundle)
 }
 
-pub(crate) fn load_v3(path: &Path) -> Result<(RouteBundle, Vec<Vec<OutputBinding>>)> {
-    let contents = fs::read_to_string(path).context("reading INGEST_ROUTES_FILE")?;
-    let version: BundleVersion =
-        serde_json::from_str(&contents).context("reading route version")?;
-    if version.version != 3 {
-        bail!("named outputs require route manifest version 3 and explicit outputs");
-    }
-    let mut outputs = Vec::new();
-    let mut bundle = load_manifest(&contents, path, |binding: NamedRouteBinding| {
-        outputs.push(binding.outputs);
-        (binding.id, binding.topic, None)
-    })?;
-    bundle.validate(path)?;
-    Ok((bundle, outputs))
-}
-
-/// Loads and validates a v1 inline bundle or v2 manifest from a JSON file.
+/// Loads and validates a v3 route manifest from a JSON file.
 ///
-/// All relative file paths resolve against the bundle's parent directory. V2 expands
+/// All relative file paths resolve against the bundle's parent directory. The loader expands
 /// explicitly listed family files into flat routes and checks canonical containment.
 /// This function does not compile schemas, access the environment, or perform network I/O.
 ///
@@ -678,28 +623,14 @@ pub fn load(path: impl AsRef<Path>) -> Result<RouteBundle> {
 
     let contents = fs::read_to_string(path)
         .with_context(|| format!("reading route bundle '{}'", path.display()))?;
-    let version: BundleVersion = serde_json::from_str(&contents)
-        .with_context(|| format!("parsing route bundle '{}'", path.display()))?;
-    let mut bundle = match version.version {
-        1 => serde_json::from_str::<RouteBundle>(&contents)
-            .with_context(|| format!("parsing route bundle '{}'", path.display()))?,
-        2 => load_manifest(&contents, path, |binding: RouteBinding| {
-            (binding.id, binding.topic, binding.sink_target)
-        })
-        .with_context(|| format!("loading route manifest '{}'", path.display()))?,
-        version => {
-            bail!("unsupported route bundle version {version}; only versions 1 and 2 are supported")
-        }
-    };
-    bundle
-        .validate(path)
-        .with_context(|| format!("validating route bundle '{}'", path.display()))?;
-    for (index, route) in bundle.routes.iter().enumerate() {
-        route
-            .validate_influx_mapping()
-            .with_context(|| format!("validating routes[{index}]"))?;
-    }
-    Ok(bundle)
+    let manifest: RouteManifest = serde_json::from_str(&contents).with_context(|| {
+        format!(
+            "parsing route bundle '{}'; configure a version 3 route manifest and INGEST_SINKS_FILE",
+            path.display()
+        )
+    })?;
+    load_manifest(manifest, path)
+        .with_context(|| format!("loading route manifest '{}'", path.display()))
 }
 
 /// Reports deprecated topic-routing environment variable names.
@@ -743,6 +674,7 @@ mod tests {
         json!({
             "id": "test-route",
             "topic": "test/topic",
+            "outputs": [{"sink": "history", "target": "sensors"}],
             "schema": "schemas/test.json",
             "device_id": "test-device",
             "measurement": "test_measurement",
@@ -755,7 +687,7 @@ mod tests {
 
     fn valid_bundle() -> Value {
         json!({
-            "version": 1,
+            "version": 3,
             "routes": [valid_route()]
         })
     }
@@ -763,24 +695,48 @@ mod tests {
     fn load_value(value: &Value) -> Result<RouteBundle> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("routes.json");
-        fs::write(&path, serde_json::to_vec(value)?)?;
-        load(path)
+        fs::create_dir(dir.path().join("schemas"))?;
+        for file in ["test.json", "resource.json", "output.json"] {
+            fs::write(dir.path().join("schemas").join(file), "{}")?;
+        }
+        let mut manifest = value.clone();
+        let routes = manifest.as_object_mut().unwrap().remove("routes").unwrap();
+        let mut files = Vec::new();
+        for (index, route) in routes.as_array().unwrap().iter().enumerate() {
+            let mut mapping = route.as_object().unwrap().clone();
+            let binding = ["id", "topic", "outputs"]
+                .into_iter()
+                .map(|key| (key.to_owned(), mapping.remove(key).unwrap()))
+                .collect::<serde_json::Map<String, Value>>();
+            let family = json!({"routes": [binding], "mapping": mapping});
+            let file = format!("family-{index}.json");
+            fs::write(dir.path().join(&file), serde_json::to_vec(&family)?)?;
+            files.push(file);
+        }
+        manifest["route_files"] = json!(files);
+        fs::write(&path, serde_json::to_vec(&manifest)?)?;
+        let loaded = load(path)?;
+        for route in &loaded.routes {
+            route.validate_influx_mapping()?;
+        }
+        Ok(loaded)
     }
 
-    fn v2_family(id: &str, topic: &str) -> Value {
+    fn v3_family(id: &str, topic: &str) -> Value {
         let mut mapping = valid_route();
         let object = mapping.as_object_mut().unwrap();
         object.remove("id");
         object.remove("topic");
-        json!({"routes": [{"id": id, "topic": topic}], "mapping": mapping})
+        let outputs = object.remove("outputs").unwrap();
+        json!({"routes": [{"id": id, "topic": topic, "outputs": outputs}], "mapping": mapping})
     }
 
-    fn write_v2_fixture(directory: &Path) -> Result<(PathBuf, Value, Value)> {
+    fn write_v3_fixture(directory: &Path) -> Result<(PathBuf, Value, Value)> {
         fs::create_dir_all(directory.join("routes/nested"))?;
         fs::create_dir_all(directory.join("schemas"))?;
         fs::write(directory.join("schemas/test.json"), "{}")?;
-        let manifest = json!({"version": 2, "route_files": ["routes/nested/first.json"]});
-        let family = v2_family("first", "test/first");
+        let manifest = json!({"version": 3, "route_files": ["routes/nested/first.json"]});
+        let family = v3_family("first", "test/first");
         let path = directory.join("routes.json");
         fs::write(&path, serde_json::to_vec(&manifest)?)?;
         fs::write(
@@ -791,11 +747,11 @@ mod tests {
     }
 
     #[test]
-    fn test_route_config_v2_expands_families_in_order_from_manifest_root() -> Result<()> {
+    fn test_route_config_v3_expands_families_in_order_from_manifest_root() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let (path, mut manifest, mut family) = write_v2_fixture(directory.path())?;
+        let (path, mut manifest, mut family) = write_v3_fixture(directory.path())?;
         family["routes"].as_array_mut().unwrap().push(json!({
-            "id": "second", "topic": "test/second", "sink_target": "metrics"
+            "id": "second", "topic": "test/second", "outputs": [{"sink": "history", "target": "metrics"}]
         }));
         family["mapping"]["output_schema"] = json!("schemas/test.json");
         manifest["route_files"]
@@ -810,13 +766,13 @@ mod tests {
         )?;
         fs::write(
             directory.path().join("routes/last.json"),
-            serde_json::to_vec(&v2_family("third", "test/third"))?,
+            serde_json::to_vec(&v3_family("third", "test/third"))?,
         )?;
         fs::write(directory.path().join("routes/inactive.json"), "not JSON")?;
 
         let bundle = load(&path)?;
 
-        assert_eq!(bundle.version, 2);
+        assert_eq!(bundle.version, 3);
         assert_eq!(
             bundle
                 .routes
@@ -825,8 +781,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["first", "second", "third"]
         );
-        assert!(bundle.routes[0].sink_target.is_none());
-        assert_eq!(bundle.routes[1].sink_target.as_deref(), Some("metrics"));
+        assert_eq!(&*bundle.routes[0].outputs[0].target, "sensors");
+        assert_eq!(&*bundle.routes[1].outputs[0].target, "metrics");
         assert_eq!(
             bundle.routes[0].schema,
             directory.path().join("schemas/test.json").canonicalize()?
@@ -845,9 +801,9 @@ mod tests {
     }
 
     #[test]
-    fn test_route_config_v2_rejects_invalid_manifest_and_file_references() -> Result<()> {
+    fn test_route_config_v3_rejects_invalid_manifest_and_file_references() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let (path, manifest, _) = write_v2_fixture(directory.path())?;
+        let (path, manifest, _) = write_v3_fixture(directory.path())?;
         for (key, value, expected) in [
             ("route_files", json!([]), "at least one"),
             ("route_files", json!([""]), "empty"),
@@ -878,9 +834,9 @@ mod tests {
     }
 
     #[test]
-    fn test_route_config_v2_rejects_invalid_families_and_mapping_overrides() -> Result<()> {
+    fn test_route_config_v3_rejects_invalid_families_and_mapping_overrides() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let (path, _, family) = write_v2_fixture(directory.path())?;
+        let (path, _, family) = write_v3_fixture(directory.path())?;
         for (pointer, value) in [
             ("/routes", json!([])),
             ("/mapping", json!(null)),
@@ -889,7 +845,7 @@ mod tests {
             ("/mapping/sink_target", json!("hidden-target")),
             ("/mapping/unknown", json!(true)),
             ("/routes/0/fields", json!({})),
-            ("/routes/0/sink_target", json!(null)),
+            ("/routes/0/outputs", json!(null)),
             ("/routes/0/topic", json!(null)),
             ("/unknown", json!(true)),
         ] {
@@ -910,9 +866,9 @@ mod tests {
     }
 
     #[test]
-    fn test_route_config_v2_rejects_cross_file_duplicate_ids_and_schema_escapes() -> Result<()> {
+    fn test_route_config_v3_rejects_cross_file_duplicate_ids_and_schema_escapes() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let (path, mut manifest, mut family) = write_v2_fixture(directory.path())?;
+        let (path, mut manifest, mut family) = write_v3_fixture(directory.path())?;
         manifest["route_files"]
             .as_array_mut()
             .unwrap()
@@ -945,10 +901,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_route_config_v2_rejects_symlink_escapes() -> Result<()> {
+    fn test_route_config_v3_rejects_symlink_escapes() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let outside = tempfile::tempdir()?;
-        let (path, manifest, family) = write_v2_fixture(directory.path())?;
+        let (path, manifest, family) = write_v3_fixture(directory.path())?;
         std::os::unix::fs::symlink(outside.path(), directory.path().join("outside"))?;
         fs::write(outside.path().join("family.json"), "{}")?;
         let mut invalid_manifest = manifest.clone();
@@ -975,43 +931,6 @@ mod tests {
             json!({"https://schemas.test/outside": "outside/schema.json"});
         fs::write(&path, serde_json::to_vec(&invalid_manifest)?)?;
         assert!(format!("{:#}", load(&path).unwrap_err()).contains("escape"));
-        Ok(())
-    }
-
-    #[test]
-    fn test_route_config_loads_v1_bundle_and_resolves_paths() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("routes.json");
-        let mut bundle = valid_bundle();
-        bundle["routes"][0]["output_schema"] = json!("schemas/output.json");
-        bundle["schema_resources"] = json!({
-            "https://schemas.example.test/climate": "schemas/climate-resource.json"
-        });
-        fs::write(&path, serde_json::to_vec(&bundle)?)?;
-
-        let loaded = load(&path)?;
-
-        assert_eq!(loaded.version, 1);
-        assert_eq!(loaded.routes.len(), 1);
-        assert_eq!(
-            loaded.routes[0].schema,
-            dir.path().join("schemas/test.json")
-        );
-        let expected_output_schema = dir.path().join("schemas/output.json");
-        assert_eq!(
-            loaded.routes[0].output_schema.as_deref(),
-            Some(expected_output_schema.as_path())
-        );
-        assert_eq!(
-            loaded.schema_resources["https://schemas.example.test/climate"],
-            dir.path().join("schemas/climate-resource.json")
-        );
-        assert!(loaded.routes[0].tags.is_empty());
-        assert!(loaded.routes[0].calculations.is_empty());
-        assert!(!loaded.routes[0].cache);
-        assert!(loaded.routes[0].output_schema.is_some());
-        assert!(!loaded.routes[0].fields["temp_c"].optional);
-        assert!(loaded.routes[0].fields["temp_c"].default.is_none());
         Ok(())
     }
 
@@ -1046,11 +965,11 @@ mod tests {
     #[test]
     fn test_route_config_rejects_unsupported_version() {
         let mut bundle = valid_bundle();
-        bundle["version"] = json!(3);
+        bundle["version"] = json!(2);
 
         let err = load_value(&bundle).expect_err("unsupported version must fail");
 
-        assert!(format!("{err:#}").contains("only versions 1 and 2 are supported"));
+        assert!(format!("{err:#}").contains("require route manifest version 3"));
     }
 
     #[test]
@@ -1060,7 +979,7 @@ mod tests {
 
         let err = load_value(&bundle).expect_err("empty route set must fail");
 
-        assert!(format!("{err:#}").contains("at least one route"));
+        assert!(format!("{err:#}").contains("at least one file"));
     }
 
     #[test]
@@ -1518,6 +1437,7 @@ mod tests {
                 .parent()
                 .expect("fixture has a parent")
                 .join("zigbee-climate.schema.json")
+                .canonicalize()?
         );
         Ok(())
     }

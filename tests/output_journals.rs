@@ -62,7 +62,10 @@ async fn journals_have_independent_budgets_cursors_and_replay() -> Result<()> {
     let configs = [a, b];
     let mut journals = open(dir.path(), &configs).await?;
     for (index, (wal, _)) in journals.outputs.iter().enumerate() {
-        assert_eq!(wal.capacity_bytes().1, configs[index].wal_max_bytes);
+        assert_eq!(
+            wal.capacity_handle().snapshot().1,
+            configs[index].wal_max_bytes
+        );
         wal.append_durable(sample()).await.unwrap();
     }
     let (_, reader) = &mut journals.outputs[0];
@@ -145,7 +148,7 @@ async fn refusal_preserves_torn_bytes_and_cursor_then_drained_removal_is_safe() 
         .err()
         .context("changed identity should fail")?;
     assert!(format!("{changed:#}").contains("replay identity changed"));
-    let pending = open(dir.path(), &[a.clone()])
+    let pending = open(dir.path(), std::slice::from_ref(&a))
         .await
         .err()
         .context("pending removal should fail")?;
@@ -159,7 +162,10 @@ async fn refusal_preserves_torn_bytes_and_cursor_then_drained_removal_is_safe() 
         .await
         .err()
         .context("corrupt cursor should fail")?;
-    assert!(format!("{corrupt:#}").contains("cursor points to a missing segment"));
+    assert!(
+        format!("{corrupt:#}").contains("cursor points to a missing segment"),
+        "{corrupt:#}"
+    );
     assert_eq!(fs::read(&log)?, bytes);
     assert_eq!(fs::read(&cursor)?, [9; 16]);
     fs::remove_file(cursor)?;

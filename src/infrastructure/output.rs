@@ -27,7 +27,6 @@ const INVENTORY_LIMIT: usize = 64 * 1024;
 const MQTT_SUBSCRIPTIONS: [&str; 2] = [".mqtt-subscriptions.0.json", ".mqtt-subscriptions.1.json"];
 
 /// Open named journals in configured sink order under a single locked output root.
-#[allow(dead_code, reason = "Named output startup is wired in issue #60")]
 pub struct OutputJournals {
     pub outputs: Vec<(Wal, WalSubscription)>,
     _root: Journal,
@@ -39,7 +38,6 @@ impl OutputJournals {
     /// # Errors
     /// Returns an error for an unsafe layout, changed destination identity, pending
     /// owner removal, a journal ownership conflict, or a recovery failure.
-    #[allow(dead_code, reason = "Named output startup is wired in issue #60")]
     pub async fn open(
         root: PathBuf,
         quarantine: PathBuf,
@@ -64,7 +62,10 @@ impl OutputJournals {
     ) -> Result<Self> {
         let root = prospective_directory(root)?;
         let quarantine = prospective_directory(quarantine)?;
-        if path_contains(&root, &quarantine) || path_contains(&quarantine, &root) {
+        if path_contains(&root, &quarantine)
+            || path_contains(&quarantine, &root)
+            || filesystem_alias(&root, &quarantine)?
+        {
             bail!("WAL_DIR and QUARANTINE_DIR must be separate, non-nested directories");
         }
         if !(1..=MAX_SINKS).contains(&sinks.len()) || queue_capacity == 0 {
@@ -429,4 +430,34 @@ fn path_contains(parent: &Path, child: &Path) -> bool {
     {
         child.starts_with(parent)
     }
+}
+
+#[cfg(unix)]
+fn filesystem_alias(left: &Path, right: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    // Container bind mounts can give the same directory different canonical paths.
+    let mut right_ancestors = Vec::new();
+    for ancestor in right.ancestors() {
+        if let Some(info) = metadata(ancestor)? {
+            right_ancestors.push((info.dev(), info.ino(), right.strip_prefix(ancestor)?));
+        }
+    }
+    for ancestor in left.ancestors() {
+        if let Some(info) = metadata(ancestor)? {
+            let suffix = left.strip_prefix(ancestor)?;
+            if right_ancestors.iter().any(|(device, inode, other)| {
+                (info.dev(), info.ino()) == (*device, *inode)
+                    && (suffix.starts_with(other) || other.starts_with(suffix))
+            }) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(unix))]
+fn filesystem_alias(_left: &Path, _right: &Path) -> Result<bool> {
+    Ok(false)
 }

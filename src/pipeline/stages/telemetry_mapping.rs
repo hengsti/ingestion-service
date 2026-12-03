@@ -345,7 +345,7 @@ mod tests {
         let routes = RouteSet::compile(
             routes::load(bundle_path)?,
             "smarthome/_dlq/ingest",
-            "test_bucket",
+            &[crate::config::sinks::test_sink()],
         )?;
         let topic = "smarthome/esp32-1/bme680";
         let route = routes.select(topic).expect("configured sensor route");
@@ -374,6 +374,7 @@ mod tests {
         serde_json::from_value(json!({
             "id": "test-route",
             "topic": "home/+/sensor",
+            "outputs": [{"sink": "history", "target": "test_bucket"}],
             "schema": "sensor.schema.json",
             "device_id": device_id,
             "measurement": "telemetry",
@@ -464,6 +465,7 @@ mod tests {
         let route: RouteConfig = serde_json::from_value(json!({
             "id": "zigbee-climate",
             "topic": "zigbee2mqtt/+/temperature",
+            "outputs": [{"sink": "history", "target": "test_bucket"}],
             "schema": "climate.schema.json",
             "device_id": {"topic_segment": 1},
             "measurement": "climate",
@@ -523,6 +525,7 @@ mod tests {
         let route: RouteConfig = serde_json::from_value(json!({
             "id": "firmware-status",
             "topic": "smarthome/+/status",
+            "outputs": [{"sink": "history", "target": "test_bucket"}],
             "schema": "status.schema.json",
             "device_id": {"pointer": "/device_id"},
             "measurement": "device_status",
@@ -923,6 +926,7 @@ mod tests {
         let route: RouteConfig = serde_json::from_value(json!({
             "id": "firmware-sensor",
             "topic": "smarthome/+/sensor",
+            "outputs": [{"sink": "history", "target": "test_bucket"}],
             "schema": "sensor.schema.json",
             "device_id": {"pointer": "/device_id", "topic_segment": 1},
             "measurement": "bme680",

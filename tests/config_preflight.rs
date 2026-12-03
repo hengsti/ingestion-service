@@ -19,15 +19,16 @@ fn preflight_command(directory: &TempDir, routes_file: &Path) -> Command {
         .env("MQTT_CLIENT_ID", "preflight-test")
         .env("MQTT_TOPIC_DLQ", "test/dlq")
         .env("INGEST_ROUTES_FILE", routes_file)
-        .env("OUTPUT_SINK", "influx")
-        .env("INFLUX_URL", "http://localhost:8086")
-        .env("INFLUX_ORG", "test")
-        .env("INFLUX_BUCKET", "test")
-        .env("INFLUX_TOKEN", "synthetic-preflight-token")
+        .env(
+            "INGEST_SINKS_FILE",
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("config")
+                .join("sinks.json"),
+        )
+        .env("INGEST_HISTORY_TOKEN", "synthetic-preflight-token")
         .env("BATCH_SIZE", "1")
         .env("FLUSH_INTERVAL_MS", "1")
         .env("WAL_DIR", directory.path().join("wal"))
-        .env("WAL_MAX_BYTES", "268435456")
         .env("QUARANTINE_DIR", directory.path().join("quarantine"))
         .env("QUARANTINE_MAX_BYTES", "268435456")
         .env("METRICS_BIND", "127.0.0.1:19090")
@@ -38,6 +39,12 @@ fn preflight_command(directory: &TempDir, routes_file: &Path) -> Command {
         command.env("SystemRoot", system_root);
     }
     command
+}
+
+fn climate_family() -> Result<Value> {
+    Ok(serde_json::from_str(include_str!(
+        "../config/examples/climate/routes/climate.json"
+    ))?)
 }
 
 fn production_routes() -> PathBuf {
@@ -54,17 +61,32 @@ fn climate_routes() -> PathBuf {
         .join("routes.json")
 }
 
-fn write_route_bundle(directory: &TempDir, bundle: &Value, raw_schema: &str) -> Result<PathBuf> {
+fn write_route_bundle(
+    directory: &TempDir,
+    family: &Value,
+    raw_schema: &str,
+) -> Result<(PathBuf, PathBuf)> {
     let config_dir = directory.path().join("config");
+    let routes_dir = config_dir.join("routes");
     let schemas_dir = config_dir.join("schemas");
+    fs::create_dir_all(&routes_dir)?;
     fs::create_dir_all(&schemas_dir)?;
-    fs::write(config_dir.join("routes.json"), serde_json::to_vec(bundle)?)?;
+    let manifest = config_dir.join("routes.json");
+    let family_path = routes_dir.join("climate.json");
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&json!({
+            "version": 3,
+            "route_files": ["routes/climate.json"]
+        }))?,
+    )?;
+    fs::write(&family_path, serde_json::to_vec(family)?)?;
     fs::write(schemas_dir.join("climate.schema.json"), raw_schema)?;
     fs::write(
         schemas_dir.join("climate.output.schema.json"),
         include_str!("../config/examples/climate/schemas/climate.output.schema.json"),
     )?;
-    Ok(config_dir.join("routes.json"))
+    Ok((manifest, family_path))
 }
 
 fn combined_output(output: &Output) -> String {
@@ -90,7 +112,7 @@ fn copy_fixture_tree(source: &Path, destination: &Path) -> Result<()> {
 }
 
 #[test]
-fn test_check_config_v2_validates_complete_nested_bundle_from_another_cwd() -> Result<()> {
+fn test_check_config_v3_validates_complete_nested_bundle_from_another_cwd() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let config = directory.path().join("config");
     copy_fixture_tree(
@@ -119,11 +141,7 @@ fn test_check_config_v2_validates_complete_nested_bundle_from_another_cwd() -> R
             "overlapping",
         ),
         ("/routes/0/topic", json!("test/dlq"), "DLQ"),
-        (
-            "/routes/0/sink_target",
-            json!({"token": "sentinel-secret"}),
-            "sink_target",
-        ),
+        ("/routes/0/outputs", json!([]), "outputs"),
         (
             "/mapping/schema",
             json!("schemas/missing.json"),
@@ -154,7 +172,7 @@ fn test_check_config_v2_validates_complete_nested_bundle_from_another_cwd() -> R
         assert!(!message.contains("synthetic-preflight-token"));
     }
     let mut collision = family.clone();
-    collision["routes"][0]["sink_target"] = json!("example-sensors");
+    collision["routes"][0]["outputs"][0]["target"] = json!("example-sensors");
     collision["mapping"]["measurement"] = json!("climate");
     collision["mapping"]["fields"] = json!({"temp_c": {"pointer": "/code", "type": "boolean"}});
     fs::write(&family_path, serde_json::to_vec(&collision)?)?;
@@ -221,29 +239,38 @@ fn test_check_config_rejects_previous_strict_shelly_tags() -> Result<()> {
 }
 
 #[test]
-fn test_check_config_rejects_invalid_fallback_bucket_with_bounded_diagnostic() -> Result<()> {
+fn test_check_config_rejects_removed_global_output_settings() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let output = preflight_command(&directory, &climate_routes())
-        .env("INFLUX_BUCKET", "x".repeat(10_000))
-        .arg("--check-config")
-        .output()?;
-    assert!(!output.status.success());
-    let message = combined_output(&output);
-    assert!(message.contains("INFLUX_BUCKET"));
-    assert!(message.len() < 4096);
-    assert!(!message.contains("synthetic-preflight-token"));
+    for (name, value) in [
+        ("OUTPUT_SINK", "influx"),
+        ("INFLUX_URL", "http://localhost:8086"),
+        ("INFLUX_ORG", "test"),
+        ("INFLUX_BUCKET", "test"),
+        ("INFLUX_TOKEN", "synthetic-preflight-token"),
+        ("WAL_MAX_BYTES", "268435456"),
+    ] {
+        let output = preflight_command(&directory, &production_routes())
+            .env(name, value)
+            .arg("--check-config")
+            .output()?;
+        assert!(!output.status.success(), "{name} was accepted");
+        let message = combined_output(&output);
+        assert!(message.contains(name), "{name}: {message}");
+        assert!(message.contains("INGEST_SINKS_FILE"), "{name}: {message}");
+        assert!(message.len() < 4096);
+        assert!(!message.contains("synthetic-preflight-token"));
+    }
     assert!(!directory.path().join("wal").exists());
     assert!(!directory.path().join("quarantine").exists());
     Ok(())
 }
 
 #[test]
-fn test_check_config_accepts_explicit_sink_target_and_rejects_invalid_targets() -> Result<()> {
+fn test_check_config_accepts_explicit_outputs_and_rejects_invalid_targets() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let mut bundle: Value =
-        serde_json::from_str(include_str!("../config/examples/climate/routes.json"))?;
-    bundle["routes"][0]["sink_target"] = json!("synthetic-metrics");
-    let path = write_route_bundle(
+    let mut bundle = climate_family()?;
+    bundle["routes"][0]["outputs"][0]["target"] = json!("synthetic-metrics");
+    let (path, family_path) = write_route_bundle(
         &directory,
         &bundle,
         include_str!("../config/examples/climate/schemas/climate.schema.json"),
@@ -260,13 +287,12 @@ fn test_check_config_accepts_explicit_sink_target_and_rejects_invalid_targets() 
         json!("x".repeat(256)),
         json!({"token": "secret"}),
     ] {
-        bundle["routes"][0]["sink_target"] = target;
-        fs::write(&path, serde_json::to_vec(&bundle)?)?;
+        bundle["routes"][0]["outputs"][0]["target"] = target;
+        fs::write(&family_path, serde_json::to_vec(&bundle)?)?;
         let output = preflight_command(&directory, &path)
             .arg("--check-config")
             .output()?;
         assert!(!output.status.success());
-        assert!(combined_output(&output).contains("sink_target"));
         assert!(!combined_output(&output).contains("secret"));
         assert!(combined_output(&output).len() < 4096);
     }
@@ -290,6 +316,19 @@ fn test_check_config_accepts_synthetic_climate_bundle() -> Result<()> {
     assert!(combined_output(&output).contains("valid"));
     assert!(!directory.path().join("wal").exists());
     assert!(!directory.path().join("quarantine").exists());
+    Ok(())
+}
+
+#[test]
+fn test_check_config_requires_a_sinks_file() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let output = preflight_command(&directory, &production_routes())
+        .env_remove("INGEST_SINKS_FILE")
+        .arg("--check-config")
+        .output()?;
+    assert!(!output.status.success());
+    assert!(combined_output(&output).contains("INGEST_SINKS_FILE"));
+    assert!(!directory.path().join("wal").exists());
     Ok(())
 }
 
@@ -356,7 +395,7 @@ fn test_check_config_rejects_extra_and_unknown_arguments() -> Result<()> {
 }
 
 #[test]
-fn test_check_config_rejects_invalid_bundles_and_budget() -> Result<()> {
+fn test_check_config_rejects_invalid_bundles() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let invalid_json_path = directory.path().join("invalid-routes.json");
     fs::write(&invalid_json_path, "{")?;
@@ -366,21 +405,20 @@ fn test_check_config_rejects_invalid_bundles_and_budget() -> Result<()> {
     assert!(!output.status.success());
     assert!(combined_output(&output).contains("parsing route bundle"));
 
-    let mut bundle: Value =
-        serde_json::from_str(include_str!("../config/examples/climate/routes.json"))?;
+    let mut bundle = climate_family()?;
     let remote_schema = json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
         "$ref": "https://schemas.invalid/climate.schema.json"
     });
-    let route_path = write_route_bundle(&directory, &bundle, &remote_schema.to_string())?;
+    let (route_path, _) = write_route_bundle(&directory, &bundle, &remote_schema.to_string())?;
     let output = preflight_command(&directory, &route_path)
         .arg("--check-config")
         .output()?;
     assert!(!output.status.success());
     assert!(combined_output(&output).contains("schema"));
 
-    bundle["routes"][0]["calculations"] = json!(["unknown_calculation"]);
-    let route_path = write_route_bundle(
+    bundle["mapping"]["calculations"] = json!(["unknown_calculation"]);
+    let (route_path, _) = write_route_bundle(
         &directory,
         &bundle,
         include_str!("../config/examples/climate/schemas/climate.schema.json"),
@@ -391,9 +429,9 @@ fn test_check_config_rejects_invalid_bundles_and_budget() -> Result<()> {
     assert!(!output.status.success());
     assert!(combined_output(&output).contains("unknown_calculation"));
 
-    bundle["routes"][0]["calculations"] = json!(["dew_point"]);
-    bundle["routes"][0]["fields"]["dew_point_c"] = json!({"pointer": "/temp_c", "type": "string"});
-    let route_path = write_route_bundle(
+    bundle["mapping"]["calculations"] = json!(["dew_point"]);
+    bundle["mapping"]["fields"]["dew_point_c"] = json!({"pointer": "/temp_c", "type": "string"});
+    let (route_path, _) = write_route_bundle(
         &directory,
         &bundle,
         include_str!("../config/examples/climate/schemas/climate.schema.json"),
@@ -404,12 +442,6 @@ fn test_check_config_rejects_invalid_bundles_and_budget() -> Result<()> {
     assert!(!output.status.success());
     assert!(combined_output(&output).contains("dew_point_c"));
 
-    let output = preflight_command(&directory, &climate_routes())
-        .env("WAL_MAX_BYTES", "1")
-        .arg("--check-config")
-        .output()?;
-    assert!(!output.status.success());
-    assert!(combined_output(&output).contains("WAL_MAX_BYTES"));
     assert!(!directory.path().join("wal").exists());
     assert!(!directory.path().join("quarantine").exists());
     Ok(())

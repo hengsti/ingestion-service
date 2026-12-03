@@ -36,7 +36,6 @@ struct SinkEntry {
 #[derive(Clone, Debug)]
 pub struct NamedSink {
     pub id: String,
-    #[allow(dead_code, reason = "The named WAL runtime is wired in issue #60")]
     pub wal_max_bytes: u64,
     pub backend: SinkBackend,
 }
@@ -44,7 +43,6 @@ pub struct NamedSink {
 /// Connection and credential settings for an implemented output role.
 #[derive(Clone, Debug)]
 pub enum SinkBackend {
-    #[allow(dead_code, reason = "The named sink factory is wired in issue #60")]
     Influx {
         url: Url,
         org: String,
@@ -74,6 +72,13 @@ pub(crate) fn validate_influx_url(url: &Url) -> Result<()> {
 }
 
 impl SinkBackend {
+    /// Returns the backend's bounded configuration and metrics label.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Influx { .. } => "influx",
+        }
+    }
+
     pub(crate) fn validate_binding(&self, route: &routes::RouteConfig, target: &str) -> Result<()> {
         match self {
             Self::Influx { .. } => {
@@ -90,10 +95,6 @@ impl SinkBackend {
 /// # Errors
 /// Returns an error for unreadable files, invalid settings, missing referenced
 /// credentials, or incompatible routes and destinations.
-#[allow(
-    dead_code,
-    reason = "The binary activates the named preflight in issue #60"
-)]
 pub fn preflight(
     sinks_file: impl AsRef<Path>,
     routes_file: impl AsRef<Path>,
@@ -102,9 +103,22 @@ pub fn preflight(
     secret: impl FnMut(&str) -> Option<String>,
 ) -> Result<(Vec<NamedSink>, RouteSet)> {
     let sinks = load(sinks_file.as_ref(), segment_bytes, secret)?;
-    let (bundle, outputs) = routes::load_v3(routes_file.as_ref())?;
-    let routes = RouteSet::compile_named(bundle, outputs, &sinks, dlq_topic)?;
+    let bundle = routes::load(routes_file)?;
+    let routes = RouteSet::compile(bundle, dlq_topic, &sinks)?;
     Ok((sinks, routes))
+}
+
+#[cfg(test)]
+pub(crate) fn test_sink() -> NamedSink {
+    NamedSink {
+        id: "history".to_owned(),
+        wal_max_bytes: 512 * 1024 * 1024,
+        backend: SinkBackend::Influx {
+            url: Url::parse("http://localhost:8086").expect("fixture URL"),
+            org: "fixture".to_owned(),
+            token: "fixture-token".to_owned().into(),
+        },
+    }
 }
 
 fn load(

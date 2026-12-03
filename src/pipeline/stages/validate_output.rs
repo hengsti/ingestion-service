@@ -299,11 +299,12 @@ mod tests {
         });
         fields[reading_key] = json!({"pointer": "/reading", "type": "float"});
         let bundle: RouteBundle = serde_json::from_value(json!({
-            "version": 1,
+            "version": 3,
             "schema_resources": {},
             "routes": [{
                 "id": "test-route",
                 "topic": "home/+/sensor",
+                "outputs": [{"sink": "history", "target": "test_bucket"}],
                 "schema": raw_schema_path,
                 "output_schema": output_schema_path,
                 "device_id": "device-1",
@@ -313,7 +314,11 @@ mod tests {
                 "timestamp": {"source": "received_at"}
             }]
         }))?;
-        let routes = Arc::new(RouteSet::compile(bundle, "home/dlq", "test_bucket")?);
+        let routes = Arc::new(RouteSet::compile(
+            bundle,
+            "home/dlq",
+            &[crate::config::sinks::test_sink()],
+        )?);
         let route = routes.select(TOPIC).context("test route should match")?;
         let record = TelemetryRecord {
             route_id: "test-route".to_owned(),
@@ -425,10 +430,11 @@ mod tests {
             serde_json::to_vec(&json!({"$schema": DRAFT_7, "type": "object"}))?,
         )?;
         let bundle: RouteBundle = serde_json::from_value(json!({
-            "version": 1,
+            "version": 3,
             "routes": [{
                 "id": "iaq-route",
                 "topic": "home/+/sensor",
+                "outputs": [{"sink": "history", "target": "test_bucket"}],
                 "schema": schema_path,
                 "device_id": "device-1",
                 "measurement": "air",
@@ -441,7 +447,7 @@ mod tests {
                 "calculations": ["iaq"]
             }]
         }))?;
-        let routes = RouteSet::compile(bundle, "home/dlq", "test_bucket")?;
+        let routes = RouteSet::compile(bundle, "home/dlq", &[crate::config::sinks::test_sink()])?;
         let route = routes.select(TOPIC).context("IAQ route should match")?;
         let mut record = TelemetryRecord {
             route_id: "iaq-route".to_owned(),
@@ -499,7 +505,7 @@ mod tests {
         let routes = RouteSet::compile(
             crate::config::routes::load("config/routes.json")?,
             "home/dlq",
-            "test_bucket",
+            &[crate::config::sinks::test_sink()],
         )?;
         let topic = "shellyplugmg3-907069671340/status/switch:0";
         let route = routes.select(topic).context("Shelly route")?;

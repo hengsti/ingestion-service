@@ -5,10 +5,8 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 use crate::calculations::CalculationRegistry;
-use crate::config::routes::{
-    DeviceIdSource, FieldType, OutputBinding, RouteBundle, RouteConfig, TagValue,
-};
-use crate::config::sinks::NamedSink;
+use crate::config::routes::{DeviceIdSource, FieldType, RouteBundle, RouteConfig, TagValue};
+use crate::config::sinks::{NamedSink, MAX_SINKS};
 use crate::infrastructure::schema::{load_schema_resources, CompiledSchema};
 use crate::model::topic::MqttTopicFilter;
 
@@ -42,16 +40,6 @@ impl CompiledOutput {
 }
 
 impl CompiledRoute {
-    /// Returns the destination resolved at startup, including the legacy fallback.
-    #[must_use]
-    #[allow(
-        dead_code,
-        reason = "Only staged tests still inspect the first output directly"
-    )]
-    pub fn sink_target(&self) -> &str {
-        self.outputs[0].target()
-    }
-
     /// Returns the output bindings compiled in route declaration order.
     pub fn outputs(&self) -> &[CompiledOutput] {
         &self.outputs
@@ -107,54 +95,34 @@ pub struct RouteSet {
 }
 
 impl RouteSet {
-    /// Compiles a validated route bundle and rejects DLQ feedback subscriptions.
+    /// Compiles a route bundle against the configured sinks and rejects DLQ feedback.
     ///
     /// # Errors
     ///
     /// Returns an error for an invalid DLQ topic, unsupported bundle version, empty route
-    /// set, invalid/overlapping filters, invalid sink targets or fallback, DLQ feedback,
-    /// or schema compilation failure. Omitted targets inherit `default_target`.
-    pub fn compile(bundle: RouteBundle, dlq_topic: &str, default_target: &str) -> Result<Self> {
-        if !matches!(bundle.version, 1 | 2) {
-            bail!("unsupported route bundle version {}", bundle.version);
+    /// set, invalid or overlapping filters, invalid output targets, DLQ feedback, or
+    /// schema compilation failure.
+    pub fn compile(bundle: RouteBundle, dlq_topic: &str, sinks: &[NamedSink]) -> Result<Self> {
+        if bundle.version != 3 {
+            bail!("named outputs require route manifest version 3 and explicit outputs");
         }
-        crate::config::routes::validate_sink_target(default_target)
-            .context("invalid INFLUX_BUCKET fallback")?;
+        if !(1..=MAX_SINKS).contains(&sinks.len()) {
+            bail!("expected one to {MAX_SINKS} configured sinks");
+        }
         let outputs = bundle
             .routes
             .iter()
             .map(|route| {
-                route.validate_influx_mapping()?;
-                let target = route.sink_target.as_deref().unwrap_or(default_target);
-                crate::config::routes::validate_sink_target(target)?;
-                Ok(vec![CompiledOutput {
-                    sink_index: 0,
-                    target: Arc::from(target),
-                }])
-            })
-            .collect::<Result<_>>()?;
-        Self::compile_routes(bundle, outputs, dlq_topic)
-    }
-
-    pub(crate) fn compile_named(
-        bundle: RouteBundle,
-        outputs: Vec<Vec<OutputBinding>>,
-        sinks: &[NamedSink],
-        dlq_topic: &str,
-    ) -> Result<Self> {
-        let outputs = outputs
-            .into_iter()
-            .zip(&bundle.routes)
-            .map(|(bindings, route)| {
+                let bindings = &route.outputs;
                 if bindings.is_empty() || bindings.len() > sinks.len() {
                     bail!(
                         "route '{}' must select one or more distinct configured outputs",
                         route.id
                     );
                 }
-                let mut seen = [false; crate::config::sinks::MAX_SINKS];
+                let mut seen = [false; MAX_SINKS];
                 bindings
-                    .into_iter()
+                    .iter()
                     .map(|binding| {
                         let index = sinks
                             .iter()
@@ -180,7 +148,7 @@ impl RouteSet {
                             })?;
                         Ok(CompiledOutput {
                             sink_index: index,
-                            target: Arc::from(binding.target),
+                            target: Arc::clone(&binding.target),
                         })
                     })
                     .collect::<Result<Vec<_>>>()
@@ -351,6 +319,16 @@ impl RouteSet {
             .collect()
     }
 
+    /// Returns whether any active route requires this sink.
+    pub fn uses_sink(&self, index: usize) -> bool {
+        self.routes.iter().any(|route| {
+            route
+                .outputs()
+                .iter()
+                .any(|output| output.sink_index() == index)
+        })
+    }
+
     pub(crate) fn metric_labels(&self) -> impl Iterator<Item = Arc<str>> + '_ {
         self.routes.iter().map(|route| route.metric_label())
     }
@@ -399,7 +377,7 @@ mod configured_route_tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::config::routes::RouteBundle;
+    use crate::config::{routes::RouteBundle, sinks::test_sink};
     use crate::model::messages::telemetry::{TelemetryRecord, TelemetryValue};
 
     const DRAFT_7: &str = "http://json-schema.org/draft-07/schema#";
@@ -434,9 +412,14 @@ mod configured_route_tests {
         route
     }
 
-    fn bundle(routes: Vec<serde_json::Value>) -> Result<RouteBundle> {
+    fn bundle(mut routes: Vec<serde_json::Value>) -> Result<RouteBundle> {
+        for route in &mut routes {
+            if route.get("outputs").is_none() {
+                route["outputs"] = json!([{"sink": "history", "target": "test_bucket"}]);
+            }
+        }
         Ok(serde_json::from_value(json!({
-            "version": 1,
+            "version": 3,
             "routes": routes,
             "schema_resources": {}
         }))?)
@@ -499,7 +482,7 @@ mod configured_route_tests {
             "https://schemas.test/identity".to_owned(),
             identity_schema_path.clone(),
         );
-        let routes = RouteSet::compile(route_bundle, "smarthome/dlq", "test_bucket")?;
+        let routes = RouteSet::compile(route_bundle, "smarthome/dlq", &[test_sink()])?;
 
         fs::remove_file(sensor_schema_path)?;
         fs::remove_file(status_schema_path)?;
@@ -547,7 +530,7 @@ mod configured_route_tests {
             "rel_hum_perc": {"pointer": "/rel_hum_perc", "type": "float"}
         });
         configured["calculations"] = json!(["dew_point"]);
-        let routes = RouteSet::compile(bundle(vec![configured])?, "home/dlq", "test_bucket")?;
+        let routes = RouteSet::compile(bundle(vec![configured])?, "home/dlq", &[test_sink()])?;
         let compiled = routes
             .select("home/lab/sensor")
             .context("configured route should match")?;
@@ -596,22 +579,25 @@ mod configured_route_tests {
         });
 
         let mut independent = mapped.clone();
-        independent["sink_target"] = json!("independent-bucket");
+        independent["outputs"] = json!([{"sink": "history", "target": "independent-bucket"}]);
         assert!(
             RouteSet::compile(
                 bundle(vec![calculated.clone(), independent])?,
                 "home/dlq",
-                "test_bucket"
+                &[test_sink()],
             )
             .is_ok(),
             "field types may differ in independent buckets"
         );
 
-        let error =
-            match RouteSet::compile(bundle(vec![calculated, mapped])?, "home/dlq", "test_bucket") {
-                Ok(_) => anyhow::bail!("conflicting field types must fail compilation"),
-                Err(error) => error,
-            };
+        let error = match RouteSet::compile(
+            bundle(vec![calculated, mapped])?,
+            "home/dlq",
+            &[test_sink()],
+        ) {
+            Ok(_) => anyhow::bail!("conflicting field types must fail compilation"),
+            Err(error) => error,
+        };
         let message = format!("{error:#}");
 
         assert!(message.contains("dew_point_c"));
@@ -634,7 +620,7 @@ mod configured_route_tests {
         });
         configured["calculations"] = json!(["dew_point"]);
 
-        assert!(RouteSet::compile(bundle(vec![configured])?, "home/dlq", "test_bucket").is_err());
+        assert!(RouteSet::compile(bundle(vec![configured])?, "home/dlq", &[test_sink()]).is_err());
         Ok(())
     }
 
@@ -648,7 +634,7 @@ mod configured_route_tests {
             route("duplicate", "home/+/status", &schema_path),
         ])?;
 
-        assert!(RouteSet::compile(routes, "home/dlq", "test_bucket").is_err());
+        assert!(RouteSet::compile(routes, "home/dlq", &[test_sink()]).is_err());
         Ok(())
     }
 
@@ -659,18 +645,18 @@ mod configured_route_tests {
         write_schema(&schema_path, json!({"$schema": DRAFT_7, "type": "object"}))?;
 
         let variable_suffix = bundle(vec![route("suffix", "example/#", &schema_path)])?;
-        assert!(RouteSet::compile(variable_suffix, "dlq/topic", "test_bucket").is_err());
+        assert!(RouteSet::compile(variable_suffix, "dlq/topic", &[test_sink()]).is_err());
 
         for topic in ["example/+/#", "example/+"] {
             let mut configured = route("bad-tag", topic, &schema_path);
             configured["tags"] = json!({"house": {"topic_segment": 2}});
             assert!(
-                RouteSet::compile(bundle(vec![configured])?, "other/dlq", "test_bucket").is_err()
+                RouteSet::compile(bundle(vec![configured])?, "other/dlq", &[test_sink()]).is_err()
             );
         }
 
         let fixed_segment = bundle(vec![route("fixed", "example/+/status/#", &schema_path)])?;
-        assert!(RouteSet::compile(fixed_segment, "other/dlq", "test_bucket").is_ok());
+        assert!(RouteSet::compile(fixed_segment, "other/dlq", &[test_sink()]).is_ok());
         Ok(())
     }
 
@@ -684,13 +670,13 @@ mod configured_route_tests {
             route("wildcard", "home/+", &schema_path),
             route("literal", "home/lab", &schema_path),
         ])?;
-        assert!(RouteSet::compile(overlap, "home/dlq", "test_bucket").is_err());
+        assert!(RouteSet::compile(overlap, "home/dlq", &[test_sink()]).is_err());
 
         let feedback = bundle(vec![route("all-home", "home/#", &schema_path)])?;
-        assert!(RouteSet::compile(feedback, "home/dlq", "test_bucket").is_err());
+        assert!(RouteSet::compile(feedback, "home/dlq", &[test_sink()]).is_err());
 
         let wildcard_dlq = bundle(vec![route("sensor", "home/sensor", &schema_path)])?;
-        assert!(RouteSet::compile(wildcard_dlq, "home/+", "test_bucket").is_err());
+        assert!(RouteSet::compile(wildcard_dlq, "home/+", &[test_sink()]).is_err());
         Ok(())
     }
 }

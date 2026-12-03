@@ -57,16 +57,14 @@ pub struct InfluxSink {
 
 impl InfluxSink {
     /// Builds an InfluxDB v2 client; each batch supplies its saved bucket target.
-    /// The legacy `bucket` argument validates the configured fallback only.
     ///
     /// The `token` is kept wrapped in [`SecretString`] and only exposed when
     /// building the `Authorization` header, so it is never logged or surfaced
     /// via `Debug`.
     ///
     /// # Errors
-    /// Returns an error for an invalid fallback bucket or HTTP client failure.
-    pub fn new(url: &str, org: &str, bucket: &str, token: SecretString) -> Result<Self> {
-        crate::config::routes::validate_sink_target(bucket)?;
+    /// Returns an error if the HTTP client cannot be constructed.
+    pub fn new(url: &str, org: &str, token: SecretString) -> Result<Self> {
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -88,7 +86,12 @@ impl InfluxSink {
 
 /// Joins WAL payloads into a newline-delimited Influx write body.
 fn build_body(batch: &[WalEvent]) -> String {
-    let mut body = String::new();
+    let bytes = batch
+        .iter()
+        .fold(batch.len().saturating_sub(1), |size, event| {
+            size.saturating_add(event.payload.len())
+        });
+    let mut body = String::with_capacity(bytes);
     for event in batch {
         if !body.is_empty() {
             body.push('\n');
@@ -126,7 +129,7 @@ impl Sink for InfluxSink {
             }
             let write_url = format!("{}&bucket={}", self.write_url, urlencoding::encode(target));
 
-            let body = build_body(batch);
+            let body = bytes::Bytes::from(build_body(batch));
             let lines = batch.len();
 
             let start = Instant::now();
@@ -153,7 +156,8 @@ impl Sink for InfluxSink {
                 match send_result {
                     // Network/timeout failures are always transient — retry.
                     Err(e) => {
-                        last_err = anyhow::anyhow!("Influx write request failed: {}", e);
+                        last_err =
+                            anyhow::anyhow!("Influx write request failed: {}", e.without_url());
                         continue;
                     }
                     Ok(resp) if !resp.status().is_success() => {

@@ -20,11 +20,9 @@ use serde_json::json;
 use smarthome_ingest::{
     config::routes,
     infrastructure::{
-        router::RouteSet,
         sink::{influx::InfluxSink, Sink},
         wal::{
             cursor::read_cursor,
-            forwarder::run_forwarder,
             types::{WalEvent, WalOptions},
             wal::Wal,
         },
@@ -74,7 +72,6 @@ fn sink(url: &str) -> Result<Arc<dyn Sink>> {
     Ok(Arc::new(InfluxSink::new(
         url,
         "test",
-        "changed-default",
         "test-token".to_owned().into(),
     )?))
 }
@@ -97,7 +94,7 @@ async fn synthetic_routes_keep_types_timestamps_and_buckets_on_replay_after_rout
         "room".to_owned(),
         serde_json::from_value(json!({"pointer": "/label"}))?,
     );
-    let routes = Arc::new(RouteSet::compile(bundle, "example/dlq", "old-default")?);
+    let routes = Arc::new(common::compile_routes(bundle, "example/dlq")?);
     let (pipeline, mut sub, _cache, directory) = common::build_pipeline_with_routes(routes).await;
     let mut expected = Vec::new();
     for kind in ["samples", "samples", "health", "samples", "health"] {
@@ -134,29 +131,37 @@ async fn synthetic_routes_keep_types_timestamps_and_buckets_on_replay_after_rout
     drop(pipeline);
     drop(sub);
 
-    // A different route bundle and fallback must never retarget already durable output.
+    // A different route bundle with explicit targets must never retarget already durable output.
     let mut changed = routes::load(bundle_path)?;
-    changed.routes[0].sink_target = Some("edited-bucket".to_owned());
-    changed.routes[1].sink_target = None;
-    let changed = RouteSet::compile(changed, "example/dlq", "changed-default")?;
+    changed.routes[0].outputs[0].target = Arc::from("edited-bucket");
+    changed.routes[1].outputs[0].target = Arc::from("new-metrics");
+    let changed = common::compile_routes(changed, "example/dlq")?;
     assert_eq!(
         changed
             .select("example/samples/unit")
             .context("sample route")?
-            .sink_target(),
+            .outputs()[0]
+            .target(),
         "edited-bucket"
     );
     assert_eq!(
         changed
             .select("example/health/unit")
             .context("health route")?
-            .sink_target(),
-        "changed-default"
+            .outputs()[0]
+            .target(),
+        "new-metrics"
     );
     let (wal, replay) = Wal::open_output(options(directory.path())).await?;
     let writes = Writes::default();
     let url = mock_influx(writes.clone(), axum::http::StatusCode::BAD_REQUEST).await?;
-    let forwarder = tokio::spawn(run_forwarder(replay, sink(&url)?, 2, 60_000));
+    let forwarder = tokio::spawn(common::run_forwarder_for_test(
+        replay,
+        sink(&url)?,
+        2,
+        60_000,
+        &wal,
+    ));
     drop(wal);
     tokio::time::timeout(Duration::from_secs(5), forwarder).await???;
     let requests = writes.requests.lock().unwrap();
@@ -167,39 +172,6 @@ async fn synthetic_routes_keep_types_timestamps_and_buckets_on_replay_after_rout
         .collect();
     assert_eq!(actual, expected);
     assert!(read_cursor(directory.path())?.is_some());
-    Ok(())
-}
-
-#[tokio::test]
-async fn omitted_target_freezes_the_fallback_bucket_in_durable_output() -> Result<()> {
-    let mut bundle = routes::load("config/examples/sink-targets/routes.json")?;
-    bundle.routes[1].sink_target = None;
-    let routes = Arc::new(RouteSet::compile(
-        bundle,
-        "example/dlq",
-        "original-default",
-    )?);
-    let (pipeline, mut sub, _cache, directory) = common::build_pipeline_with_routes(routes).await;
-    let mut context = PipelineContext::new_with_metadata(
-        "example/health/unit",
-        serde_json::to_vec(&json!({"code":-2,"active":false,"time":1700000000124i64}))?,
-        1700000099999,
-        false,
-    );
-    assert_eq!(
-        pipeline.run(&mut context).await,
-        PipelineOutcome::OutputStored
-    );
-    let original = sub.next().await?.context("durable output")?;
-    drop(pipeline);
-    drop(sub);
-    let (_wal, mut replay) = Wal::open_output(options(directory.path())).await?;
-    let replayed = replay.next().await?.context("replayed output")?;
-    assert_eq!(
-        replayed.event.sink_target.as_deref(),
-        Some("original-default")
-    );
-    assert_eq!(replayed.event.payload, original.event.payload);
     Ok(())
 }
 
@@ -231,7 +203,13 @@ async fn failed_target_blocks_later_output_and_replays_without_advancing_cursor(
         let writes = Writes::default();
         writes.fail_metrics.store(true, Ordering::Relaxed);
         let url = mock_influx(writes.clone(), failure).await?;
-        let handle = tokio::spawn(run_forwarder(sub, sink(&url)?, 1, 10));
+        let handle = tokio::spawn(common::run_forwarder_for_test(
+            sub,
+            sink(&url)?,
+            1,
+            10,
+            &wal,
+        ));
         tokio::time::timeout(Duration::from_secs(6), async {
             let attempts = if failure.is_client_error() { 1 } else { 3 };
             while writes
@@ -264,7 +242,13 @@ async fn failed_target_blocks_later_output_and_replays_without_advancing_cursor(
         drop(wal);
         writes.fail_metrics.store(false, Ordering::Relaxed);
         let (wal, replay) = Wal::open_output(options(directory.path())).await?;
-        let handle = tokio::spawn(run_forwarder(replay, sink(&url)?, 10, 10));
+        let handle = tokio::spawn(common::run_forwarder_for_test(
+            replay,
+            sink(&url)?,
+            10,
+            10,
+            &wal,
+        ));
         drop(wal);
         tokio::time::timeout(Duration::from_secs(5), handle).await???;
         assert_eq!(

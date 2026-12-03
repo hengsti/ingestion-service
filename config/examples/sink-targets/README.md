@@ -1,10 +1,11 @@
 # Synthetic sink targets
 
-Set `INGEST_ROUTES_FILE` to this directory's `routes.json`. The two synthetic routes
-write to `example-sensors` and `example-metrics` on the configured InfluxDB server
-and organization. Create the buckets separately and give `INFLUX_TOKEN` write access
-to both. Route JSON contains bucket names only; connection settings and credentials
-remain in the environment.
+Set `INGEST_ROUTES_FILE` to this directory's `routes.json` and configure the referenced
+named sink in `INGEST_SINKS_FILE`. The two synthetic routes write to `example-sensors`
+and `example-metrics` on that sink's configured InfluxDB server and organization.
+Create the buckets separately and give the token named by `token_env` write access to
+both. Route JSON contains sink IDs and bucket names only; connection settings and
+credentials remain outside the route bundle.
 
 Example input:
 
@@ -13,6 +14,6 @@ example/samples/unit {"temperature":21.5,"count":7,"active":false,"label":"lab",
 example/health/unit {"code":-2,"active":true,"time":1700000000124}
 ```
 
-Omitting `sink_target` uses the required `INFLUX_BUCKET` fallback. Both explicit and
-fallback destinations are frozen into new WAL records, independently of later route
-edits. See [migration instructions](../../../docs/wal-and-reliability.md#sink-target-migration).
+Each route's explicit output target is frozen into new WAL records, independently of later
+route edits. There is no fallback bucket. See
+[named-output migration instructions](../../../docs/wal-and-reliability.md#single-output-to-named-output-migration).

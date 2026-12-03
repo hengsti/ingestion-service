@@ -51,6 +51,7 @@ impl Wal {
     ///
     /// # Errors
     /// Returns journal/recovery errors, or a drain-before-upgrade migration diagnostic.
+    #[allow(dead_code, reason = "Direct output WAL replay tests use this opener")]
     pub async fn open_output(options: WalOptions) -> Result<(Self, WalSubscription)> {
         tokio::task::spawn_blocking(move || Self::open_blocking(options, true))
             .await
@@ -226,11 +227,6 @@ impl Wal {
     /// Returns the terminal writer failure, if the writer has failed.
     pub fn writer_failure(&self) -> Option<&str> {
         self.state.failure()
-    }
-
-    /// Returns accounted and maximum journal bytes without scanning the filesystem.
-    pub fn capacity_bytes(&self) -> (u64, u64) {
-        self.capacity.snapshot()
     }
 
     /// Shares the journal's live capacity state with monitoring consumers.
@@ -452,7 +448,7 @@ mod tests {
             }
             other => panic!("expected capacity pressure with the original event, got {other:?}"),
         }
-        assert!(wal.capacity_bytes().0 <= wal.capacity_bytes().1);
+        assert!(wal.capacity_handle().snapshot().0 <= wal.capacity_handle().snapshot().1);
         Ok(())
     }
 
@@ -486,17 +482,17 @@ mod tests {
             Err(AppendDurableError::Capacity(event)) => event,
             other => panic!("expected capacity pressure, got {other:?}"),
         };
-        let full = wal.capacity_bytes().0;
+        let full = wal.capacity_handle().snapshot().0;
 
         let first = recv_one(&mut sub, 2000).await.expect("first record");
         let second = recv_one(&mut sub, 2000).await.expect("second record");
         sub.commit(first.offset_after).await?;
         sub.commit(second.offset_after).await?;
-        assert!(wal.capacity_bytes().0 < full);
+        assert!(wal.capacity_handle().snapshot().0 < full);
         wal.append_durable(rejected)
             .await
             .expect("readmitted event");
-        assert!(wal.capacity_bytes().0 <= wal.capacity_bytes().1);
+        assert!(wal.capacity_handle().snapshot().0 <= wal.capacity_handle().snapshot().1);
         Ok(())
     }
 
@@ -611,7 +607,7 @@ mod tests {
 
         let (wal, _sub) = Wal::open(options).await?;
         assert!(wal.append_durable(event).await.is_ok());
-        assert!(wal.capacity_bytes().0 <= wal.capacity_bytes().1);
+        assert!(wal.capacity_handle().snapshot().0 <= wal.capacity_handle().snapshot().1);
         Ok(())
     }
 
@@ -742,7 +738,7 @@ mod tests {
         let (wal, _sub) = Wal::open(options).await?;
         assert_eq!(list_segments(dir.path())?, vec![3]);
         assert!(wal.append_durable(event).await.is_ok());
-        assert!(wal.capacity_bytes().0 <= wal.capacity_bytes().1);
+        assert!(wal.capacity_handle().snapshot().0 <= wal.capacity_handle().snapshot().1);
         Ok(())
     }
 

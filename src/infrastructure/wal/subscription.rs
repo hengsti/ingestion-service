@@ -370,7 +370,8 @@ impl WalSubscription {
         Ok(())
     }
 
-    async fn wait_or_advance(&mut self) -> bool {
+    // Wait without handing a reader or scratch buffer to blocking I/O.
+    pub(super) async fn wait_or_advance(&self) -> bool {
         // Register interest *before* inspecting `head`/closure so a flush
         // notification that races with these checks can't be lost.
         let notified = self.notify.notified();
@@ -827,7 +828,7 @@ mod tests {
             byte_offset: 128,
         }));
         let notify = Arc::new(Notify::new());
-        let mut sub = WalSubscription::new(
+        let sub = WalSubscription::new(
             Arc::new(Journal::open(dir.path().to_path_buf()).unwrap()),
             Capacity::recover(dir.path(), 128 * 1024 * 1024).unwrap(),
             head,

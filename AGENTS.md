@@ -18,11 +18,11 @@ to verify behavior; older explanatory docs can drift.
 
 ## Application and code map
 
-A Rust 2021 service that ingests smart-home telemetry, validates and maps it through a
-configured route, stages encoded output in a local write-ahead log (WAL), and forwards
-batches to a sink. MQTT and InfluxDB v2 are the only implemented input/output pair today.
-Axum serves latest cached device state over HTTP/SSE; Prometheus metrics and JSON tracing
-expose operation.
+A Rust 2021 service that ingests smart-home telemetry from MQTT, validates and maps it
+through a configured route, durably fans output to independent named WALs, and forwards
+batches to named sinks. InfluxDB v2 is the only implemented sink backend. Axum serves
+latest cached device state over HTTP/SSE; Prometheus metrics and JSON tracing expose
+operation.
 Broker/database administration, device firmware, and dashboards are outside this repo.
 
 | Area | Start here |
@@ -30,6 +30,7 @@ Broker/database administration, device firmware, and dashboards are outside this
 | Startup, worker pool, shutdown, route registration | `src\main.rs` |
 | Environment parsing and source/sink selection | `src\config.rs` |
 | Input transport, dispatch, DLQ publishing | `src\infrastructure\source\mod.rs`, `src\infrastructure\source\mqtt.rs` |
+| Named output config, journal ownership, output adapters | `src\config\sinks.rs`, `src\infrastructure\output.rs`, `src\infrastructure\sink` |
 | Stage interface, context, runner, implementations | `src\pipeline\stage.rs`, `src\pipeline\context.rs`, `src\pipeline\runner.rs`, `src\pipeline\stages` |
 | Telemetry types, topic matching, calculations, routing, schemas | `src\model`, `src\calculations.rs`, `src\infrastructure\router.rs`, `src\infrastructure\schema.rs`, `config` |
 | Encoding, sink errors, InfluxDB line protocol | `src\infrastructure\sink\mod.rs`, `src\infrastructure\sink\influx.rs`, `src\infrastructure\sink\point.rs` |
@@ -43,8 +44,8 @@ Broker/database administration, device firmware, and dashboards are outside this
 Source -> IngestDispatcher -> bounded worker queues -> Pipeline
 Pipeline: decode -> validate_raw -> transform -> validate_output
           -> cache_update -> persist -> observe
-persist: Encoder -> WAL append -> WAL forwarder -> Sink
-Context marked for DLQ -> failure stage -> active source's DlqPublisher
+persist: fan out to selected outputs -> independent WALs -> supervised forwarders -> sinks
+reject: quarantine -> active source's DlqPublisher
 ```
 
 Stages run sequentially for each message, but workers run concurrently. Round-robin
@@ -62,13 +63,14 @@ dispatch does not guarantee per-device processing order across workers.
   compilation, and bound copied mapping data before repeated pointers amplify it. Every
   encoder's allocation-free size bound must cover its encoded bytes and saturate on
   overflow. Validate it before cache/encoding and check actual size before WAL append.
-- **Bundle layouts share one runtime:** accept v1 inline bundles and v2 manifests listing
-  explicit family files. V2 bindings supply only `id`, `topic` and optional `sink_target`;
-  each family shares one mapping without overrides. Resolve all references from the
-  manifest directory, reject duplicate files and canonical path escapes, and validate the
-  complete expanded route set before activation. Keep discovery, recursive includes and
-  per-message configuration work out of the loader. Older binaries require a v1 config
-  directory for rollback; preserve Server-owned files and pending WAL destinations.
+- **Bundle layout is version 3 only:** the required manifest lists explicit family files.
+  Bindings supply `id`, `topic`, and explicit `outputs` entries naming configured sinks and
+  targets; each family shares one mapping without overrides. `INGEST_SINKS_FILE` defines
+  named sink identities, credentials by environment-variable name, and independent WAL
+  budgets. Resolve references from the manifest directory, reject duplicate files and
+  canonical path escapes, and validate the complete expanded route set before activation.
+  Keep discovery, recursive includes and per-message configuration work out of the loader.
+  V1/v2 routes and global `OUTPUT_SINK`/`INFLUX_*` configuration are rejected.
 - **Outcomes are explicit:** deterministic invalid input uses
   `ctx.mark_rejection(reason)` and is acknowledged only after durable quarantine.
   Operational stage errors and `ctx.mark_deferred(reason)` never become input rejections.
@@ -76,10 +78,10 @@ dispatch does not guarantee per-device processing order across workers.
   DLQ publish failure after quarantine is logged, not recursively republished.
 - **Context carries stage state:** use `PipelineContext` accessors and propagate missing
   state errors with `?`. Do not bypass validation or silently synthesize missing values.
-- **Transport boundaries stay paired:** `build_source` constructs `Source` and
-  `DlqPublisher` together; `build_output` constructs `Encoder` and `Sink` together.
-  Keep concrete MQTT/InfluxDB dependencies out of generic pipeline and WAL code.
-  `Encoder::encode` remains synchronous and performs no I/O.
+- **Transport boundaries stay paired:** source construction pairs `Source` and
+  `DlqPublisher`; each named output pairs its `Encoder`, `Sink`, independent WAL, and
+  forwarder. Keep concrete MQTT/InfluxDB dependencies out of generic pipeline and WAL
+  code. `Encoder::encode` remains synchronous and performs no I/O.
 - **WAL acknowledgement is a sync boundary:** `PersistStage` must await
   `Wal::append_durable`, not substitute `try_append`. The writer flushes and syncs
   the record before publishing its head or resolving its receipt; new segment and
@@ -87,12 +89,13 @@ dispatch does not guarantee per-device processing order across workers.
   depend on the filesystem and storage honoring sync, and do not yet imply durable
   MQTT acknowledgement. WAL records contain already encoded sink payloads, not raw
   input JSON; account for queued records when changing encoders or serialization.
-- **Destinations survive replay:** each output WAL record freezes the route's resolved
-  `sink_target` (literal bucket, falling back to `INFLUX_BUCKET`). Batch consecutive
-  compatible targets only; a failed target blocks the single ordered cursor. Output
-  startup refuses pending legacy records without destinations: drain with the old binary
-  and original bucket first. Targeted frame prefixes are deliberately rejected by old
-  binaries, including on rollback; quarantine keeps its legacy framing.
+- **Destinations survive replay:** each output WAL record freezes its explicit route target.
+  Every named output has an independent WAL, byte budget, batch, and commit cursor. A failed
+  output blocks only its own cursor; other outputs continue draining. Keep sink replay
+  identity unchanged while its journal has pending records. Startup rejects the old flat
+  single-output WAL; drain it with the old binary and use a separate output root for v3.
+  Older binaries cannot read the named-output layout; preserve the matching old config and
+  WAL for rollback. Quarantine keeps its separate legacy framing.
 - **Replay and commit are coupled:** both retryable and permanent sink errors retain
   the batch without advancing the cursor. Only successful sink writes advance through
   `offset_after`, never past the synced WAL head. Retry cursor commits without
@@ -106,25 +109,28 @@ dispatch does not guarantee per-device processing order across workers.
   progress; a real reconnect discards pending QoS 1 input so broker replay owns it.
   WAL capacity pressure waits for reclaim; initial and subsequent writer-queue contention
   retain the encoded event until writer progress. Terminal writer failures defer input,
-  not quarantine it. Subscriber ACK eligibility requires durable output or quarantine.
+  not quarantine it. Subscriber ACK eligibility requires durable appends to every selected
+  output or a durable quarantine record.
   Queue eligible PUBACKs in receive order even when workers complete out of order.
   Do not replace bounded queues with unbounded buffering.
-- **Journal ownership and budgets:** WAL and quarantine use separate, exclusively locked
-  directories and required byte limits. Count recovered segments, pending reservations,
-  metadata headroom, and pending deletions; release reclaimed bytes only after directory
-  sync. Do not scan the filesystem per append or claim these budgets are filesystem quotas.
+- **Journal ownership and budgets:** the output root, each sink journal, and quarantine use
+  separate, exclusively locked directories with configured byte limits. Count recovered
+  segments, pending reservations, metadata headroom, and pending deletions; release reclaimed
+  bytes only after directory sync. Do not scan the filesystem per append or claim these
+  budgets are filesystem quotas.
 - **Cache is not a delivery receipt:** only routes with `cache: true` update the
   latest-state cache, and that update occurs before WAL persistence. Preserve HTTP/SSE
   envelopes; cached state does not prove successful persistence or sink delivery. When
   full, reject an uncached device update that is not newer than the oldest retained entry.
 - **Shutdown attempts a bounded drain:** release persistence pressure waits, then give
-  queued workers and the forwarder's final partial-batch flush a shared five-second
+  queued workers and all output forwarders' final partial-batch flushes a shared five-second
   deadline. Unfinished input stays unacknowledged; preserve uncommitted WAL data for replay.
 - **Readiness is durable intake, not database delivery:** `/healthz` remains liveness.
-  `/readyz` requires reconciled subscriptions, available bounded admission, both writable
-  journals with capacity, live workers/forwarder and no reader or cursor-commit fault.
-  Sink retrying/blocked alone does not make intake unready. Shutdown disables readiness
-  before draining; HTTP and metrics share the in-memory operational snapshots.
+  `/readyz` requires reconciled subscriptions, available bounded admission, writable
+  quarantine and required output journals with capacity, live workers/forwarders and no
+  reader or cursor-commit fault. Sink retrying/blocked alone does not make intake unready.
+  Shutdown disables readiness before draining; HTTP and metrics share the in-memory
+  operational snapshots, including per-sink pressure.
 
 ## Rust conventions and change boundaries
 
@@ -196,13 +202,16 @@ Release build: `cargo build --release --locked`. Container build:
   `MQTT_CLEAN_SESSION=true` is rejected; durable intake requires a persistent session.
   `WAL_QUEUE_CAPACITY` must be positive. Compose supplies its own values; do not
   confuse them with code defaults.
-- `INGEST_ROUTES_FILE` supplies the route bundle; MQTT subscriptions derive only from
-  its compiled filters. The shipped firmware sensor filter is `smarthome/+/bme680`.
+- `INGEST_ROUTES_FILE` supplies the required v3 route bundle and `INGEST_SINKS_FILE`
+  supplies the required named outputs; MQTT subscriptions derive only from compiled
+  filters. The shipped firmware sensor filter is `smarthome/+/bme680`.
   `MQTT_TOPIC_DLQ` is required and publish-only. Removed
   sensor/status subscription variables and `ENFORCE_TOPIC_DEVICE_MATCH` must fail
   startup with a migration hint.
 - Register each configured route's six route-labeled counters at zero before workers run;
   use `CompiledRoute::metric_label()` for updates so IDs remain shared and exporter-safe.
+- `WAL_DIR` is the output-journal root; each sink's `wal_max_bytes` is configured in the
+  sinks file. `WAL_MAX_BYTES`, `OUTPUT_SINK`, and global `INFLUX_*` settings are rejected.
 - Change `src\config.rs`, `compose.yaml`, and `docs\configuration.md` together when
   changing the environment contract. CI renders Compose and checks its environment
   keys against the code; update that check when the contract requires it.

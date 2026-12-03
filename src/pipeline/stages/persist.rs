@@ -255,7 +255,7 @@ mod tests {
             let routes = RouteSet::compile(
                 routes::load("config/routes.json").expect("load routes"),
                 "smarthome/_dlq/ingest",
-                "test_bucket",
+                &[crate::config::sinks::test_sink()],
             )
             .expect("compile routes");
             routes
@@ -423,7 +423,7 @@ mod tests {
             .await
             .expect("first append");
         wal.append_durable(event).await.expect("second append");
-        let (used, max) = wal.capacity_bytes();
+        let (used, max) = wal.capacity_handle().snapshot();
         let frame_bytes =
             (max - used - crate::infrastructure::wal::capacity::SEGMENT_ALLOWANCE_BYTES) as usize;
         wal.append_durable(WalEvent {
@@ -489,7 +489,7 @@ mod tests {
             .await
             .expect("first append");
         wal.append_durable(event).await.expect("second append");
-        let (used, max) = wal.capacity_bytes();
+        let (used, max) = wal.capacity_handle().snapshot();
         let frame_bytes =
             (max - used - crate::infrastructure::wal::capacity::SEGMENT_ALLOWANCE_BYTES) as usize;
         wal.append_durable(WalEvent {
@@ -564,7 +564,7 @@ mod tests {
             .await
             .expect("first append");
         wal.append_durable(large).await.expect("second append");
-        let (used, max) = wal.capacity_bytes();
+        let (used, max) = wal.capacity_handle().snapshot();
         let frame_bytes =
             (max - used - crate::infrastructure::wal::capacity::SEGMENT_ALLOWANCE_BYTES) as usize;
         wal.append_durable(WalEvent {

@@ -143,12 +143,14 @@ Recovery copies remain under `.deploy-state/` but are no longer the normal mount
 
 ## Rollback compatibility
 
-V1 inline bundles and v2 manifests are supported by the current binary. Earlier binaries
-cannot read v2. Keep a complete v1 configuration directory paired with an older image
-before opting into v2, and explicitly select that compatible directory for rollback.
-Image rollback alone cannot restore format compatibility. See the
-[manual bundle migration](messages-and-routing.md#migrate-v1-to-v2); CD preserves operator
-files and does not convert formats or restore configuration snapshots automatically.
+The current binary requires a v3 route manifest and a version 1 named sinks file.
+Earlier binaries cannot read the v3 route contract or named-output journal layout. Preserve
+the matching old configuration and drained single-output WAL with the old image before
+cutover; image rollback alone cannot restore compatibility. See the
+[breaking route migration](messages-and-routing.md#breaking-migration-to-v3) and
+[named-output journal migration](wal-and-reliability.md#single-output-to-named-output-migration).
+CD preserves operator files and does not convert formats or restore configuration snapshots
+automatically.
 
 Rollback is supported only when the selected binary can read the existing WAL
 and quarantine journal formats; CD does not migrate journal data. The current
@@ -157,11 +159,10 @@ sink payloads (see [WAL and reliability](wal-and-reliability.md)). Preserve both
 journal volumes across recreate and rollback; never delete them to make a
 downgrade start.
 
-Targeted output frames require the new binary. Drain legacy output with the old
-binary before upgrade; a binary downgrade needs a fully drained, preserved journal
-and a separate fresh output WAL. See the exact
-[sink-target migration policy](wal-and-reliability.md#sink-target-migration) before
-selecting an older image. CD does not perform this migration.
+Named output journals are independent per sink, and older binaries cannot read them.
+Never point an older binary at the new output root. A downgrade requires the matching old
+configuration and its preserved old WAL root; preserve the new output data separately until
+it is drained or deliberately retained for recovery. CD does not perform this migration.
 
 Keep the stable MQTT client identity, persistent broker session, and
 subscription manifest in `WAL_DIR` during rollback. Deployment does not clear

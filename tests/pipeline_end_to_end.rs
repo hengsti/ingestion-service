@@ -312,16 +312,15 @@ fn synthetic_zigbee_routes(
         direct["tags"]["room"]["topic_segment"] = json!(1);
         routes.push(direct);
     }
+    for route in &mut routes {
+        route["outputs"] = json!([{"sink": "history", "target": "test_bucket"}]);
+    }
     let bundle: RouteBundle = serde_json::from_value(json!({
-        "version": 1,
+        "version": 3,
         "schema_resources": {},
         "routes": routes
     }))?;
-    Ok(Arc::new(RouteSet::compile(
-        bundle,
-        "zigbee/dlq",
-        "test_bucket",
-    )?))
+    Ok(Arc::new(common::compile_routes(bundle, "zigbee/dlq")?))
 }
 
 #[tokio::test]
@@ -543,10 +542,9 @@ async fn oversized_encoded_output_is_rejected_before_cache_update() -> Result<()
         }
     }
 
-    let routes = Arc::new(RouteSet::compile(
+    let routes = Arc::new(common::compile_routes(
         routes::load("config/routes.json")?,
         "smarthome/_dlq/ingest",
-        "test_bucket",
     )?);
     let called = Arc::new(AtomicBool::new(false));
     let encoder = Arc::new(OversizedEncoder(called.clone()));

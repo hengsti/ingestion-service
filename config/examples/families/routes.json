@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "schema_resources": {
     "https://schemas.example.test/payloads": "schemas/payloads.schema.json"
   },

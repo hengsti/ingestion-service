@@ -42,7 +42,9 @@ configuration is still active. Quiesce and settle in-flight events under their
 original routes before changing destination sets. The journals hold the already
 prepared outputs and cannot reconstruct an unfinished fan-out by themselves.
 
-The WAL is the service boundary between ingestion and output-sink availability. It lets ingestion continue while the active sink is unavailable, subject to local disk capacity and bounded input queues.
+Each output WAL is the durability boundary for one named sink. A route fans out to its
+selected outputs; ingestion can continue during a sink outage while that output's local
+budget and bounded input queues have capacity.
 
 ## Data Stored
 
@@ -71,46 +73,51 @@ targeted records to their global bucket.
 | `payload` | Complete sink payload (InfluxDB line protocol today) |
 | `sink_target` | Frozen bucket name for output; absent on legacy/quarantine records |
 
-## Sink target migration
+## Single-output to named-output migration
 
-Older route bundles remain valid: an omitted `sink_target` inherits `INFLUX_BUCKET`.
-New output records always save that resolved bucket. Route edits and fallback-bucket
-changes never reinterpret pending records. Keep the InfluxDB server and organization
-unchanged while output is pending; these connection settings are not stored per record.
+The current runtime requires a v3 route manifest and a version 1 sinks file. Every route
+binding names one or more configured sinks and explicit targets; there is no global output
+setting or fallback bucket. The new runtime also uses an output root containing one
+independently owned WAL per sink. It deliberately rejects the old flat single-output WAL.
 
-Legacy pending output has no bucket metadata. Before upgrading:
+Before upgrading:
 
-1. Keep the old binary, original routes, and original `INFLUX_BUCKET` active. Quiesce
-   publishers or otherwise stop new intake without clearing the persistent MQTT session.
-2. Let the old forwarder drain, then stop ingest cleanly. Verify its committed cursor
-   reaches the durable WAL head, including any final partial batch. Back up both journals
-   and the route bundle while stopped. Do not delete WAL files to force an upgrade.
-3. Start the new binary with the existing journal directories. Startup scans pending
-   output as part of recovery and refuses any legacy record without changing its bytes
-   or cursor. If refused, run the old version with the original bucket and finish draining.
-   Committed legacy records and existing quarantine records remain readable.
+1. Prepare and validate the v3 route manifest and sinks file with the candidate binary.
+   Keep the existing route directory, old image, and old WAL unchanged as a rollback set.
+2. Quiesce publishers or otherwise stop new intake without clearing the persistent MQTT
+   session. Let the old forwarder drain, then stop ingest cleanly. Verify its cursor has
+   reached the durable head, including the final partial batch.
+3. Configure the candidate with a separate, new output root. Preserve the old root and
+   quarantine journal. Start only after the candidate preflight succeeds and confirm
+   readiness before resuming publishers.
 
-For binary rollback, an old binary cannot reuse a WAL containing targeted frames,
-including committed frames retained in the active segment. Drain with the new binary,
-stop ingest, verify cursor equals durable head, and preserve that journal. A downgrade
-requires a separate fresh output WAL and the old-compatible route bundle; preserve the
-quarantine journal and trusted MQTT subscription history using the
+The new output WAL stores encoded payloads and explicit targets; pending entries are never
+reinterpreted by later route edits. Keep each configured sink's replay identity (backend,
+endpoint, organization, payload version, and precision) unchanged while its journal has
+pending data. Credentials may rotate independently. A sink ID cannot be rebound to a
+different replay identity until its journal is fully drained and removed through the
+supported retirement process.
+
+Older binaries cannot read the new configuration or output-root layout. Never point an old
+binary at the new output root. Rollback requires the matching old route configuration and
+the preserved old WAL root; keep the new root separate until its data has been drained or
+otherwise intentionally retained for recovery. Preserve the quarantine journal and trusted
+MQTT subscription history using the
 [stopped-ingest migration procedure](operations.md#route-changes-and-subscription-migration).
-Never point an older binary at pending targeted output or clear the broker session.
-Rolling back only route targets while staying on the new binary does not require a drain.
 
 ## Files
 
-WAL files live in `WAL_DIR`.
+The output inventory and per-sink journal directories live under `WAL_DIR`.
 
 | File | Purpose |
 |---|---|
-| `00000000000000000001.log`, `00000000000000000002.log`, ... | Segment files |
-| `commit.cursor` | 16-byte committed offset, encoded as big-endian segment id and byte offset |
-| `commit.cursor.tmp` | Temporary cursor file used before atomic rename |
-| `.journal.lock` | Persistent lock file held open while the journal is in use |
+| `sinks.inventory.json` | Durable mapping of sink IDs to replay identities and retirement state |
+| `<sink-id>/00000000000000000001.log`, ... | That sink's segment files |
+| `<sink-id>/commit.cursor` | 16-byte committed offset for that sink |
+| `<sink-id>/.journal.lock` | Persistent lock held while that sink journal is in use |
 
-Segment names use 20 decimal digits plus `.log`.
+The output root and every sink journal have separate persistent lock files. Segment names
+use 20 decimal digits plus `.log`.
 
 ## Writer
 
@@ -134,11 +141,12 @@ its version is odd or changes and may spin during publication. It represents the
 successfully synced offset. `Wal::writer_failure()` exposes a terminal writer failure
 independently of thread liveness.
 
-When capacity is full, the persist stage retains its current event and waits for a successful
-reclaim rather than treating storage pressure as a schema rejection. If the writer queue is
-full on the first attempt or during a retry, that event remains pending until the writer progresses.
-Worker queues remain bounded. Shutdown releases pressure waits and gives workers and the forwarder
-a shared five-second drain deadline, so sink recovery is not required for shutdown. Unfinished
+When a selected output's capacity is full, the persist stage retains its unfinished event
+and waits for successful reclaim rather than treating storage pressure as a schema rejection.
+If a writer queue is full on the first attempt or during a retry, that output remains pending
+until its writer progresses. Worker queues remain bounded. Shutdown releases pressure waits
+and gives workers and all output forwarders a shared five-second drain deadline, so sink
+recovery is not required for shutdown. Unfinished
 workers are aborted at the deadline without acknowledging their input or advancing the WAL cursor.
 QoS 1 messages are acknowledged only after durable output WAL or quarantine persistence. Queue
 admission failures and failed quarantine appends leave messages unacknowledged; persistent broker
@@ -228,15 +236,15 @@ Segment deletion or directory-sync failures fail the commit operation and are re
 same cursor without repeating the successful sink write. Deleted bytes remain accounted until
 the directory sync succeeds. Startup also reclaims older segments left behind after a crash.
 
-`WAL_MAX_BYTES` and `QUARANTINE_MAX_BYTES` are independent logical budgets. Each counts segment
-lengths, recovered journal metadata, pending reservations, a per-segment allowance, and fixed
-metadata headroom. Rejections are stored in the separate quarantine journal and are not sent to
-the valid-output forwarder. See [Configuration](configuration.md#wal) for the exact limits and
-minimum.
+Each sink's `wal_max_bytes` in the sinks file and `QUARANTINE_MAX_BYTES` are independent
+logical budgets. Each counts segment lengths, recovered journal metadata, pending reservations,
+a per-segment allowance, and fixed metadata headroom. Rejections are stored in the separate
+quarantine journal and are not sent to output forwarders. See
+[Configuration](configuration.md#wal) for the exact limits and minimum.
 
 ## Forwarder Guarantees
 
-The forwarder flushes when:
+Each output forwarder flushes its own batch when:
 
 - Batch length reaches `BATCH_SIZE`.
 - `FLUSH_INTERVAL_MS` ticks with a non-empty batch.
@@ -258,17 +266,18 @@ Retry backoff:
 
 Cursor commit failures after a successful sink write are retried in-loop. The sink write is not repeated while the cursor commit is being retried.
 
-Only consecutive records with the same saved destination share a batch. The forwarder
-retains at most `BATCH_SIZE` events plus one lookahead entry while flushing at a target
-boundary, and sends one HTTP request at a time. Alternating targets produce smaller
-batches and more requests; no per-target queues or forwarding tasks are added. A failed
-target blocks later destinations until repaired, preserving the single ordered cursor.
+Only consecutive records with the same saved target share a batch within one output.
+Each forwarder retains at most `BATCH_SIZE` events plus one lookahead entry while flushing
+at a target boundary, and sends one HTTP request at a time. Alternating targets produce
+smaller batches and more requests. A failed target blocks later writes only in that output;
+other output forwarders continue independently.
 
 ## Delivery Semantics
 
-The service retains WAL batches and retries delivery after both retryable and permanent sink
-failures. For QoS 1 input, PUBACK follows durable output WAL or quarantine persistence. If
-neither durable append completes, the message remains unacknowledged. QoS 0 input cannot be
+The service retains each output's WAL batch and retries delivery after retryable and permanent
+sink failures. For QoS 1 input, PUBACK follows durable appends to every selected output WAL or
+the quarantine journal. If any selected durable append does not complete, the message remains
+unacknowledged. QoS 0 input cannot be
 replayed through this contract; a persistent MQTT session is required for redelivery after
 disconnect. Broker expiry/queue limits and the local journal budgets bound the guarantee.
 Sync receipts depend on the filesystem and storage honoring sync, and do not provide
@@ -276,7 +285,7 @@ exactly-once sink delivery or protection from lost media.
 
 With the current `InfluxSink`, cases to understand are:
 
-- If InfluxDB is temporarily unavailable, the forwarder holds the batch and does not advance the cursor.
+- If an InfluxDB output is temporarily unavailable, its forwarder holds the batch and does not advance its cursor; other outputs continue.
 - If the process crashes before committing a successfully written batch, the batch can be replayed after restart.
 - If InfluxDB returns a permanent 4xx error, except `408` or `429`, the batch remains pending and blocks later writes until the destination or pending output is repaired.
 - Every encoded point carries a validated epoch-millisecond timestamp before WAL append.
@@ -289,10 +298,11 @@ The WAL is not a general event archive. Committed older segments are deleted.
 
 ## Operational Implications
 
-- Put `WAL_DIR` on persistent storage with enough capacity for the expected sink outage duration.
+- Put `WAL_DIR` on persistent storage with enough capacity for the aggregate configured output budgets and expected outage duration.
 - Alert on `wal_forwarder_retry_outage_active == 1`.
-- Alert on `wal_accounted_bytes` approaching `wal_capacity_bytes`, `wal_capacity_full_total`,
-  and underlying filesystem free space.
+- Alert on per-output `ingest_output_wal_accounted_bytes` approaching
+  `ingest_output_wal_capacity_bytes`, `wal_capacity_full_total`, and underlying filesystem
+  free space.
 - Investigate permanent sink-error logs and repair the cause; the forwarder retains the failed batch and does not advance the cursor.
 - Investigate `wal_writer_fatal_total`; it means the WAL writer exited and subsequent appends will fail.
 - Investigate `wal_forwarder_read_failed` and cursor commit/reclaim failures without

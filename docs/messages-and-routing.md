@@ -1,38 +1,40 @@
 # Messages and Routing
 
 The route bundle is the contract between MQTT publishers and the ingest pipeline.
-Set `INGEST_ROUTES_FILE` to a v1 inline JSON bundle or v2 manifest; the shipped configuration is
+Set `INGEST_ROUTES_FILE` to the required v3 manifest; the shipped configuration is
 [`config/routes.json`](../config/routes.json). MQTT subscribes to the bundle's exact
 filters. Every subscribed topic, including firmware sensor and status topics, is a
 configured route. Route selection does not infer a message type from a topic suffix or
-publisher. Schema and schema-resource paths are relative to the bundle file.
+publisher. Every route binding explicitly names its output sink and target. Schema and
+schema-resource paths are relative to the bundle file.
 
 ## Bundle files
 
-The shipped v2 manifest lists active files under [`config/routes/`](../config/routes/).
-Each file groups routes with exactly the same mapping:
+The shipped v3 manifest lists active files under [`config/routes/`](../config/routes/).
+Each family file groups bindings with exactly the same mapping:
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "route_files": ["routes/climate.json", "routes/health.json"]
 }
 ```
 
-A family file has `routes` (bindings) followed by `mapping`. Every binding supplies
-`id`, `topic`, and optionally `sink_target`. The mapping supplies the remaining existing
-route properties: raw/output schemas, identity, measurement, tags, fields, timestamp,
-calculations and cache policy. Add a device with the same format by adding a short binding;
-the field mapping stays in one place. Different mappings or fixed identities need separate
-files. Mapping overrides, inheritance and deep merging are unsupported. Unknown properties
-and binding keys inside a mapping are rejected.
+A family file has `routes` (bindings) followed by `mapping`. Every binding supplies `id`,
+`topic`, and a nonempty `outputs` array. Each output specifies a configured `sink` ID and
+explicit `target`; a sink may appear only once in a binding. The mapping supplies raw/output
+schemas, identity, measurement, tags, fields, timestamp, calculations, and cache policy.
+Add a device with the same mapping by adding a short binding. Different mappings or fixed
+identities need separate files. Mapping overrides, inheritance and deep merging are
+unsupported. Unknown properties and binding keys inside a mapping are rejected.
 
 See the runnable [family example](../config/examples/families/README.md), which uses two
-climate bindings with different destinations and a separate health family. The manifest
-may also register shared schemas with the existing `schema_resources` URI-to-file map.
+climate bindings with different targets and a separate health family. The manifest may
+also register shared schemas with the existing `schema_resources` URI-to-file map. Every
+referenced sink must be declared in [`config/sinks.json`](../config/sinks.json).
 
 All relative paths resolve from the **manifest directory**, including schema paths inside
-nested family files. V2 requires referenced files to exist inside that directory; absolute
+nested family files. V3 requires referenced files to exist inside that directory; absolute
 paths, traversal/symlink escapes and repeated family-file references fail. Only listed
 files are loaded, in manifest order and then binding order. Unlisted files are inactive;
 there is no directory discovery or recursive include mechanism. CD additionally disallows
@@ -44,39 +46,31 @@ Duplicate IDs, overlapping filters and incompatible field types are checked acro
 The same checks run with `--check-config`. There are extra file reads at startup; the
 compiled per-message path and runtime route storage model are unchanged.
 
-### Named output bindings in v3
+### Breaking migration to v3
 
-The staged v3 compiler uses the same explicit manifest-relative families. Each binding
-requires `id`, `topic`, and a nonempty `outputs` array of `{"sink":"history","target":"sensors"}`
-objects. Every sink must exist in the [sinks file](configuration.md#named-output-configuration).
-Select each sink at most once per binding. InfluxDB targets are explicit bucket names.
-The compiler checks field types within each sink, bucket and measurement. Equal measurement
-and field names can have different types in independent destinations. See the [v3 fixture](../tests/fixtures/named-outputs/routes.json).
+V1 inline bundles and v2 family manifests are not supported. Prepare v3 route and sinks
+files alongside the existing configuration:
 
-### Migrate v1 to v2
+1. Copy the full validated configuration and schemas into a candidate directory. Preserve
+   the old configuration, compatible image, and WAL data as a rollback set.
+2. Move each route's `id` and `topic` into a binding with an `outputs` array. Create a
+   version-1 sinks file with each named backend's endpoint, organization, token environment
+   variable, and independent `wal_max_bytes`. Put bucket names in each binding's explicit
+   output `target`; there is no global output or fallback bucket.
+3. Group bindings only when their mappings are identical. Set the manifest `version` to `3`,
+   list every family file explicitly, and keep schema resources relative to its directory.
+   Preserve route IDs, filter ordering, timestamps, defaults, calculations and cache policy.
+4. Validate both candidate files with the candidate binary and its normal environment using
+   `--check-config`. Provide every token variable referenced by the sinks file.
+5. Quiesce publishers, stop the old binary cleanly, and verify its single-output WAL is
+   drained. Start the candidate with a new, empty output root; the old flat WAL layout is
+   deliberately rejected. Preserve the old root for rollback and keep MQTT identity and
+   session state consistent. Change filters only through the subscription migration below.
 
-V1 inline bundles remain supported without rewriting them. Migration is optional:
-
-1. Preserve the complete validated v1 directory and its compatible image as a rollback pair.
-   Prepare v2 in a separate directory with copies of the same schemas.
-2. For each route, move `id`, `topic` and its existing optional `sink_target` into a binding.
-   Move every other property unchanged into `mapping`. Group bindings only when their
-   mappings are identical; singleton families are valid.
-3. Replace the root inline `routes` array with an explicit `route_files` array, set
-   `version` to `2`, and keep `schema_resources` unchanged. Keep every schema path relative
-   to the manifest directory. Preserve binding order, route IDs and exact MQTT filters.
-4. With the normal runtime environment, validate the new directory using the candidate
-   binary: `INGEST_ROUTES_FILE=/path/to/candidate/routes.json smarthome-ingest --check-config`.
-   Confirm identical targets, types, timestamps, defaults, calculations and cache policy.
-5. Stop ingest before switching the selected configuration directory and compatible image,
-   then restart. Preserve MQTT identity/session and both journals. A layout-only migration
-   keeps subscriptions unchanged; actual filter changes follow the existing subscription
-   migration procedure below.
-
-Binaries predating v2 cannot read the new manifest. Rolling back to one requires explicitly
-selecting its compatible v1 directory as well as its image; CD never rewrites operator files
-from a snapshot. Pending WAL records keep their encoded payload and destination. The separate
-[WAL downgrade restrictions](wal-and-reliability.md#sink-target-migration) still apply.
+The candidate binary accepts only v3 routes and named outputs. Older binaries cannot read
+the new configuration or output-journal layout. Do not point an older binary at the new
+output root; rollback requires the matching old configuration and preserved old WAL.
+See the [named-output journal migration](wal-and-reliability.md#single-output-to-named-output-migration).
 
 ## House and room tags
 
@@ -102,7 +96,7 @@ use a literal in the filter, e.g. `zigbee2mqtt/main-house/+/+`.
 For `zigbee2mqtt/<room>/<deviceId>` with a known house, use
 `"tags": {"house": "main-house", "room": {"topic_segment": 1}}`.
 Each omitted location independently becomes the literal tag value `undefined`.
-Explicit pointers still require nonempty strings. In v2, bindings share their family's
+Explicit pointers still require nonempty strings. In v3, bindings share their family's
 mapping. Use separate families for different fixed houses.
 
 Existing publishers can keep their topics. The shipped firmware sensor and status, Shelly, Aqara
@@ -217,9 +211,11 @@ For each subscribed message, the service:
 3. Maps configured JSON pointers into typed tags and fields, applies configured defaults,
    and runs the route's named calculations.
 4. Adds the reserved `device_id` tag and `mqtt_retained` boolean field, validates the
-   normalized record against its output schema and runtime constraints, then encodes it.
-5. Appends the resulting line protocol and resolved `sink_target` to the WAL before
-   forwarding it to that InfluxDB bucket.
+   normalized record against its output schema and every selected output's constraints,
+   then encodes the output payloads.
+5. Appends each payload and its explicit target to that output's independent WAL. The input
+   becomes durably accepted only after every selected WAL has synced; each forwarder then
+   writes its own batches to its configured sink.
 
 At startup, routes with duplicate IDs, reserved or colliding tag/field names, collisions
 with calculated fields, or control characters in static output names or values are
@@ -339,13 +335,13 @@ delivery. The `route` metric label replaces the old `kind=sensor|status` label; 
 
 ## InfluxDB output
 
-`sink_target` selects a literal bucket on the configured server and organization.
-Older v1 bundles can omit it to inherit `INFLUX_BUCKET`. Changing a route target only
-affects newly admitted records: pending WAL output retains its saved destination.
-Field-type compatibility is checked across routes sharing a bucket and measurement;
-independent buckets may use different field types. The
-[synthetic sink-target example](../config/examples/sink-targets/README.md) demonstrates
-separate sample and health destinations without production device assignments.
+Each route binding selects a named sink and explicit bucket target. Sink endpoint,
+organization and credentials come from the sinks file and its referenced environment
+variable. Changing a route target affects only newly admitted records; pending WAL output
+retains its encoded payload and target. Field-type compatibility is checked across routes
+sharing a sink, bucket and measurement; independent destinations may use different field
+types. The [synthetic output example](../config/examples/sink-targets/README.md) demonstrates
+separate targets without production device assignments.
 
 One encoder renders every normalized record. It writes the configured measurement, sorted
 tags and fields, and the record's validated epoch-millisecond timestamp using

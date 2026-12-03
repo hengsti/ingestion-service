@@ -11,7 +11,6 @@ use tokio::net::TcpListener;
 
 use smarthome_ingest::infrastructure::sink::{influx::InfluxSink, Sink, SinkError};
 use smarthome_ingest::infrastructure::wal::cursor::read_cursor;
-use smarthome_ingest::infrastructure::wal::forwarder::run_forwarder;
 use smarthome_ingest::infrastructure::wal::types::WalEvent;
 
 // ── mock InfluxDB server ──────────────────────────────────────────────────────
@@ -100,7 +99,6 @@ fn make_sink(url: &str) -> Arc<dyn Sink> {
         InfluxSink::new(
             url,
             "test_org",
-            "test_bucket",
             secrecy::SecretString::new("test_token".to_string()),
         )
         .unwrap(),
@@ -199,7 +197,7 @@ async fn forwarder_size_trigger_flushes_full_batch() {
     let (wal, sub, _tmp) = common::open_temp_wal().await;
 
     // batch_size = 3, long flush interval so only the size trigger can fire.
-    tokio::spawn(run_forwarder(sub, sink, 3, 10_000));
+    tokio::spawn(common::run_forwarder_for_test(sub, sink, 3, 10_000, &wal));
 
     for i in 0..3 {
         wal.try_append(status_event(&format!("dev-{i}"))).unwrap();
@@ -220,7 +218,7 @@ async fn forwarder_time_trigger_flushes_partial_batch() {
     let (wal, sub, _tmp) = common::open_temp_wal().await;
 
     // Large batch_size so only the time trigger can fire; short interval.
-    tokio::spawn(run_forwarder(sub, sink, 1_000, 50));
+    tokio::spawn(common::run_forwarder_for_test(sub, sink, 1_000, 50, &wal));
 
     wal.try_append(status_event("only")).unwrap();
 
@@ -236,10 +234,10 @@ async fn forwarder_time_trigger_flushes_partial_batch() {
 async fn forwarder_empty_wal_does_not_flush() {
     let (url, received) = spawn_mock_influx().await;
     let sink = make_sink(&url);
-    let (_wal, sub, _tmp) = common::open_temp_wal().await;
+    let (wal, sub, _tmp) = common::open_temp_wal().await;
 
     // Short interval, but nothing is ever appended.
-    tokio::spawn(run_forwarder(sub, sink, 3, 50));
+    tokio::spawn(common::run_forwarder_for_test(sub, sink, 3, 50, &wal));
 
     tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -258,7 +256,9 @@ async fn forwarder_drains_final_batch_and_terminates_when_wal_closes() {
 
     // Large batch + long interval so neither the size nor the time trigger fires;
     // only the shutdown drain can flush the buffered records.
-    let handle = tokio::spawn(run_forwarder(sub, sink, 1_000, 60_000));
+    let handle = tokio::spawn(common::run_forwarder_for_test(
+        sub, sink, 1_000, 60_000, &wal,
+    ));
 
     for i in 0..5 {
         wal.try_append(status_event(&format!("dev-{i}"))).unwrap();
@@ -299,7 +299,7 @@ async fn forwarder_outage_retries_and_commits_only_after_recovery() {
     let sink = make_sink(&url);
     let (wal, sub, tmp) = common::open_temp_wal().await;
 
-    let handle = tokio::spawn(run_forwarder(sub, sink, 1, 1));
+    let handle = tokio::spawn(common::run_forwarder_for_test(sub, sink, 1, 1, &wal));
 
     wal.try_append(status_event("dev-outage")).unwrap();
 
@@ -359,7 +359,7 @@ async fn forwarder_retries_auth_and_destination_failures_with_unchanged_payload(
     .await;
     let sink = make_sink(&url);
     let (wal, sub, tmp) = common::open_temp_wal().await;
-    let handle = tokio::spawn(run_forwarder(sub, sink, 1, 1));
+    let handle = tokio::spawn(common::run_forwarder_for_test(sub, sink, 1, 1, &wal));
 
     let event = status_event("dev-auth");
     let expected_payload = event.payload.clone();
@@ -413,7 +413,9 @@ async fn forwarder_replays_mixed_type_conflict_batch_after_http_400() {
         wal.append_durable(conflicting)
             .await
             .expect("persist conflicting event");
-        let handle = tokio::spawn(run_forwarder(sub, sink, batch_size, 60_000));
+        let handle = tokio::spawn(common::run_forwarder_for_test(
+            sub, sink, batch_size, 60_000, &wal,
+        ));
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while post_count(&received) < 2 && tokio::time::Instant::now() < deadline {

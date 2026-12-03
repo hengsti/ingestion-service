@@ -25,7 +25,6 @@ mod subscriptions;
 use crate::config::{Config, MqttSourceConfig};
 use crate::infrastructure::operations::Operations;
 use crate::infrastructure::router::RouteSet;
-use crate::infrastructure::wal::capacity::Capacity;
 use subscriptions::{filter_plan, BrokerIdentity, SubscriptionManifest};
 
 /// Delay between reconnect attempts after an event-loop poll error.
@@ -82,8 +81,6 @@ pub struct MqttSource {
     pending_acks: HashMap<AckKey, Publish>,
     ready_acks: VecDeque<AckKey>,
     pending_input: Option<IngestJob>,
-    wal_capacity: Arc<Capacity>,
-    quarantine_capacity: Arc<Capacity>,
     reconnect_pending: bool,
 }
 
@@ -218,10 +215,7 @@ impl MqttSource {
     }
 
     fn has_storage_capacity(&self) -> bool {
-        self.wal_capacity.is_writable()
-            && self.quarantine_capacity.is_writable()
-            && self.wal_capacity.has_room_for_max_record()
-            && self.quarantine_capacity.has_room_for_max_record()
+        self.operations.storage_admission_available()
     }
 
     fn publish_admission(&self, dispatcher: &IngestDispatcher) {
@@ -768,8 +762,6 @@ pub async fn build(
         pending_acks: HashMap::new(),
         ready_acks: VecDeque::new(),
         pending_input: None,
-        wal_capacity: operations.wal.clone(),
-        quarantine_capacity: operations.quarantine.clone(),
         operations,
         reconnect_pending: false,
     });
@@ -950,8 +942,11 @@ mod tests {
         capacity_limit: u64,
     ) -> (MqttSource, tempfile::TempDir) {
         let capacity_dir = tempfile::tempdir().expect("capacity directory");
-        let capacity =
-            Capacity::recover(capacity_dir.path(), capacity_limit).expect("capacity snapshot");
+        let capacity = crate::infrastructure::wal::capacity::Capacity::recover(
+            capacity_dir.path(),
+            capacity_limit,
+        )
+        .expect("capacity snapshot");
         let manifest = SubscriptionManifest::open(
             capacity_dir.path(),
             BrokerIdentity {
@@ -963,11 +958,18 @@ mod tests {
         .expect("subscription manifest");
         let (ack_tx, ack_rx) = mpsc::channel(MAX_INFLIGHT_MESSAGES);
         let publisher_client = Arc::new(Mutex::new(client.clone()));
+        let forwarder = Arc::new(crate::infrastructure::operations::ForwarderState::default());
+        forwarder.alive.store(true, Ordering::Relaxed);
         let operations = Arc::new(Operations::new(
             ready.clone(),
-            Arc::new(crate::infrastructure::operations::ForwarderState::default()),
-            capacity.clone(),
-            capacity.clone(),
+            vec![crate::infrastructure::operations::OutputOperation::new(
+                Arc::from("history"),
+                "influx",
+                true,
+                forwarder,
+                capacity.clone(),
+            )],
+            capacity,
         ));
 
         (
@@ -991,8 +993,6 @@ mod tests {
                 pending_acks: HashMap::new(),
                 ready_acks: VecDeque::new(),
                 pending_input: None,
-                wal_capacity: capacity.clone(),
-                quarantine_capacity: capacity,
                 reconnect_pending: false,
             },
             capacity_dir,

@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "schema_resources": {
     "https://smarthome-ingest/base.schema.json": "schemas/esp32-bme680/base.schema.json"
   },
