@@ -16,7 +16,10 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
-use super::{AckKey, AckReceipt, DlqPublisher, IngestDispatcher, IngestJob, Source};
+use super::{
+    AckHandle, CompletionReceipt, CompletionToken, DlqPublisher, IngestDispatcher, IngestJob,
+    Source, SourceMetadata, SourceRejection,
+};
 mod subscriptions;
 
 use crate::config::{Config, MqttSourceConfig};
@@ -31,6 +34,30 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_MQTT_PACKET_BYTES: usize = 128 * 1024;
 const MAX_INFLIGHT_MESSAGES: usize = 100;
 const MQTT_REQUEST_CAPACITY: usize = 10;
+static QOS0_REJECTION: SourceRejection =
+    SourceRejection("MQTT QoS 0 is not recoverable by the broker");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AckKey {
+    generation: u64,
+    packet_id: u16,
+    job_id: u64,
+}
+
+impl AckKey {
+    fn token(self) -> CompletionToken {
+        CompletionToken([self.generation, u64::from(self.packet_id), self.job_id])
+    }
+
+    fn from_token(CompletionToken([generation, packet_id, job_id]): CompletionToken) -> Self {
+        // The channel echoes tokens issued by this adapter with a u16 packet ID.
+        Self {
+            generation,
+            packet_id: packet_id as u16,
+            job_id,
+        }
+    }
+}
 
 /// MQTT-backed [`Source`]. Rebuilds the client after connection errors and
 /// reconciles the desired filters on every `ConnAck`. Readiness is only reported
@@ -48,8 +75,8 @@ pub struct MqttSource {
     expected_suback: Option<u16>,
     ready: Arc<AtomicBool>,
     operations: Arc<Operations>,
-    ack_tx: mpsc::Sender<AckReceipt>,
-    ack_rx: mpsc::Receiver<AckReceipt>,
+    ack_tx: mpsc::Sender<CompletionReceipt>,
+    ack_rx: mpsc::Receiver<CompletionReceipt>,
     generation: u64,
     next_job_id: u64,
     pending_acks: HashMap<AckKey, Publish>,
@@ -77,14 +104,14 @@ struct Reconciliation {
 
 impl MqttSource {
     #[cfg(all(feature = "integration-test-hooks", debug_assertions))]
-    async fn trace_receipt(&mut self, receipt: &AckReceipt) -> Result<()> {
-        let current = receipt.key.generation == self.generation
-            && self.pending_acks.contains_key(&receipt.key);
+    async fn trace_receipt(&mut self, receipt: &CompletionReceipt) -> Result<()> {
+        let key = AckKey::from_token(receipt.token);
+        let current = key.generation == self.generation && self.pending_acks.contains_key(&key);
         crate::test_hooks::trace(format!(
             "{} {} {} {}",
             if current { "receipt" } else { "receipt_stale" },
-            receipt.key.generation,
-            receipt.key.packet_id,
+            key.generation,
+            key.packet_id,
             receipt.outcome.is_ack_eligible(),
         ))
         .await
@@ -158,18 +185,17 @@ impl MqttSource {
         }
     }
 
-    fn handle_ack_receipt(&mut self, receipt: AckReceipt) -> bool {
-        if receipt.key.generation != self.generation
-            || !self.pending_acks.contains_key(&receipt.key)
-        {
+    fn handle_ack_receipt(&mut self, receipt: CompletionReceipt) -> bool {
+        let key = AckKey::from_token(receipt.token);
+        if key.generation != self.generation || !self.pending_acks.contains_key(&key) {
             return false;
         }
         if receipt.outcome.is_ack_eligible() {
-            if !self.ready_acks.contains(&receipt.key) {
-                self.ready_acks.push_back(receipt.key);
+            if !self.ready_acks.contains(&key) {
+                self.ready_acks.push_back(key);
             }
         } else {
-            self.pending_acks.remove(&receipt.key);
+            self.pending_acks.remove(&key);
             self.ready.store(false, Ordering::Relaxed);
             return true;
         }
@@ -307,7 +333,11 @@ impl MqttSource {
             .store(true, Ordering::Relaxed);
         self.operations.pending_acks.store(0, Ordering::Relaxed);
         self.invalidate_acknowledgements()?;
-        if self.pending_input.as_ref().is_some_and(|job| job.qos != 0) {
+        if self
+            .pending_input
+            .as_ref()
+            .is_some_and(|job| job.acknowledgement.is_some())
+        {
             self.pending_input = None;
         }
         self.reconciliation = None;
@@ -356,13 +386,16 @@ impl MqttSource {
             payload: publish.payload.clone(),
             received_at_ms: chrono::Utc::now().timestamp_millis(),
             receive_sequence: 0,
-            retained: publish.retain,
-            qos: match publish.qos {
-                QoS::AtMostOnce => 0,
-                QoS::AtLeastOnce => 1,
-                QoS::ExactlyOnce => 2,
+            metadata: SourceMetadata {
+                retained: Some(publish.retain),
+                qos: Some(match publish.qos {
+                    QoS::AtMostOnce => 0,
+                    QoS::AtLeastOnce => 1,
+                    QoS::ExactlyOnce => 2,
+                }),
             },
-            acknowledgement: key.map(|key| super::AckHandle::new(key, self.ack_tx.clone())),
+            rejection: (publish.qos == QoS::AtMostOnce).then_some(&QOS0_REJECTION),
+            acknowledgement: key.map(|key| AckHandle::new(key.token(), self.ack_tx.clone())),
         };
 
         if !self.has_storage_capacity() {
@@ -597,9 +630,9 @@ impl Source for MqttSource {
                                 crate::test_hooks::barrier("after_dispatch").await?;
                                 // Keep transport polling paused while observing the full
                                 // shared request queue and its first waiting acknowledgement.
-                                let oldest = self.pending_acks.keys().min_by_key(|key| key.job_id).copied();
+                                let oldest = self.pending_acks.keys().min_by_key(|key| key.job_id).map(|key| key.token());
                                 while let Some(receipt) = self.ack_rx.recv().await {
-                                    let oldest_complete = Some(receipt.key) == oldest;
+                                    let oldest_complete = Some(receipt.token) == oldest;
                                     self.trace_receipt(&receipt).await?;
                                     if self.handle_ack_receipt(receipt) {
                                         self.reset_connection()?;
@@ -1273,8 +1306,8 @@ mod tests {
             },
         );
 
-        assert!(source.handle_ack_receipt(AckReceipt {
-            key,
+        assert!(source.handle_ack_receipt(CompletionReceipt {
+            token: key.token(),
             outcome: PipelineOutcome::Deferred(DeferredReason::PersistenceFailure),
         }));
 
@@ -1433,8 +1466,8 @@ mod tests {
                 payload: bytes::Bytes::from_static(b"{}"),
                 received_at_ms: 0,
                 receive_sequence: 0,
-                retained: false,
-                qos: 1,
+                metadata: SourceMetadata::default(),
+                rejection: None,
                 acknowledgement: None,
             })
             .is_ok());
@@ -1451,6 +1484,8 @@ mod tests {
         );
         assert!(source.try_dispatch_pending_input(&dispatcher));
         let job = rx.recv().await.context("retained QoS 1 job")?;
+        assert_eq!(job.metadata.qos, Some(1));
+        assert!(job.rejection.is_none());
         assert!(
             job.acknowledgement
                 .context("QoS 1 receipt")?
@@ -1504,7 +1539,11 @@ mod tests {
         source.dispatch_publish(test_publish(QoS::AtMostOnce, 0), &dispatcher)?;
 
         let job = rx.recv().await.expect("admitted QoS 0 job");
-        assert_eq!(job.qos, 0);
+        assert_eq!(job.metadata.qos, Some(0));
+        assert_eq!(
+            job.rejection.map(SourceRejection::reason),
+            Some(QOS0_REJECTION.reason())
+        );
         assert!(job.acknowledgement.is_none());
         assert!(source.pending_acks.is_empty());
         Ok(())
@@ -1530,8 +1569,8 @@ mod tests {
                 payload: bytes::Bytes::from_static(b"{}"),
                 received_at_ms: 0,
                 receive_sequence: 0,
-                retained: false,
-                qos: 1,
+                metadata: SourceMetadata::default(),
+                rejection: None,
                 acknowledgement: None,
             })
             .expect("first job should occupy worker queue");
@@ -1542,7 +1581,11 @@ mod tests {
             .pending_input
             .as_ref()
             .expect("unadmitted QoS 0 must be retained for quarantine");
-        assert_eq!(pending.qos, 0);
+        assert_eq!(pending.metadata.qos, Some(0));
+        assert_eq!(
+            pending.rejection.map(SourceRejection::reason),
+            Some(QOS0_REJECTION.reason())
+        );
         assert!(pending.acknowledgement.is_none());
         assert!(source.reconnect_pending);
 
@@ -1629,20 +1672,21 @@ mod tests {
             .pending_acks
             .insert(current_key, test_publish(QoS::AtLeastOnce, 17));
 
-        assert!(!source.handle_ack_receipt(AckReceipt {
-            key: AckKey {
+        assert!(!source.handle_ack_receipt(CompletionReceipt {
+            token: AckKey {
                 generation: 4,
                 packet_id: 17,
                 job_id: 1,
-            },
+            }
+            .token(),
             outcome: PipelineOutcome::OutputStored,
         }));
         assert!(source.ready_acks.is_empty());
         assert!(source.pending_acks.contains_key(&current_key));
     }
 
-    #[test]
-    fn test_mqtt_source_out_of_order_completions_ack_in_receive_order() -> Result<()> {
+    #[tokio::test]
+    async fn test_mqtt_source_out_of_order_completions_ack_in_receive_order() -> Result<()> {
         let options = TestMqttOptions::new("test-ordered-ack", "localhost", 1883);
         let (client, eventloop) = AsyncClient::new(options.clone(), 1);
         let (mut source, _dir) = test_source(
@@ -1657,37 +1701,31 @@ mod tests {
         let dispatcher = IngestDispatcher::new(vec![tx]);
         source.dispatch_publish(test_publish(QoS::AtLeastOnce, 41), &dispatcher)?;
         source.dispatch_publish(test_publish(QoS::AtLeastOnce, 7), &dispatcher)?;
-        let first = rx
-            .try_recv()?
-            .acknowledgement
-            .context("first ACK handle")?
-            .key;
+        let first = rx.try_recv()?.acknowledgement.context("first ACK handle")?;
         let second = rx
             .try_recv()?
             .acknowledgement
-            .context("second ACK handle")?
-            .key;
-
-        source.handle_ack_receipt(AckReceipt {
-            key: second,
-            outcome: PipelineOutcome::OutputStored,
-        });
+            .context("second ACK handle")?;
+        assert!(second.complete(PipelineOutcome::OutputStored).await);
+        let second_receipt = source.ack_rx.try_recv()?;
+        source.handle_ack_receipt(second_receipt);
 
         assert_eq!(
             source.pending_acks.len(),
             2,
             "later completion must not ACK past unfinished input"
         );
-        source.handle_ack_receipt(AckReceipt {
-            key: first,
-            outcome: PipelineOutcome::OutputStored,
-        });
+        assert!(first.complete(PipelineOutcome::OutputStored).await);
+        let first_receipt = source.ack_rx.try_recv()?;
+        source.handle_ack_receipt(first_receipt);
+        let first_key = AckKey::from_token(first_receipt.token);
+        let second_key = AckKey::from_token(second_receipt.token);
         assert!(
-            !source.pending_acks.contains_key(&first),
+            !source.pending_acks.contains_key(&first_key),
             "first receipt must take the sole request slot"
         );
-        assert!(source.pending_acks.contains_key(&second));
-        assert_eq!(source.ready_acks.front(), Some(&second));
+        assert!(source.pending_acks.contains_key(&second_key));
+        assert_eq!(source.ready_acks.front(), Some(&second_key));
         Ok(())
     }
 

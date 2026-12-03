@@ -15,13 +15,30 @@ use crate::infrastructure::{
     },
     wal::types::WalEvent,
 };
-use crate::model::messages::telemetry::TelemetryRecord;
+use crate::model::messages::telemetry::{validate_line_text, TelemetryRecord, TelemetryValue};
+
+const MAX_INFLUX_TIMESTAMP_MS: i64 = 9_223_372_036_854;
 
 /// Renders canonical messages as InfluxDB line protocol, pairing 1:1 with
 /// [`InfluxSink`] (both are constructed together for a given output sink).
 pub struct InfluxEncoder;
 
 impl Encoder for InfluxEncoder {
+    fn validate(&self, record: &TelemetryRecord) -> Result<()> {
+        if !(-MAX_INFLUX_TIMESTAMP_MS..=MAX_INFLUX_TIMESTAMP_MS).contains(&record.timestamp_ms) {
+            anyhow::bail!("timestamp_ms is outside the supported Influx timestamp range");
+        }
+        for value in record.tags.values() {
+            validate_line_text(value, "tag value")?;
+        }
+        for value in record.fields.values() {
+            if let TelemetryValue::String(value) = value {
+                validate_line_text(value, "string field")?;
+            }
+        }
+        Ok(())
+    }
+
     fn encoded_size_upper_bound(&self, record: &TelemetryRecord) -> usize {
         line_protocol_size_upper_bound(record)
     }
@@ -262,7 +279,7 @@ mod tests {
                 ("bool".to_owned(), TelemetryValue::Boolean(false)),
             ]),
             source_topic: "home/dev-1/weather".to_owned(),
-            retained: false,
+            retained: Some(false),
         };
         let mut line = String::new();
 
@@ -288,7 +305,7 @@ mod tests {
                 ("bool".to_owned(), TelemetryValue::Boolean(true)),
             ]),
             source_topic: "home/dev-1/weather".to_owned(),
-            retained: false,
+            retained: Some(false),
         };
         let mut line = String::new();
 
@@ -310,7 +327,7 @@ mod tests {
                 TelemetryValue::String(r#"σ\"line"#.to_owned()),
             )]),
             source_topic: "home/dev-1/weather".to_owned(),
-            retained: false,
+            retained: Some(false),
         };
         let mut line = "prefix|".to_owned();
 
@@ -332,7 +349,7 @@ mod tests {
             tags: BTreeMap::from([("tag, =\\".to_owned(), "value, =\\".to_owned())]),
             fields: BTreeMap::from([("field, =\\".to_owned(), TelemetryValue::Boolean(false))]),
             source_topic: "home/dev-1/weather".to_owned(),
-            retained: false,
+            retained: Some(false),
         };
 
         for timestamp in [i64::MIN, i64::MAX, -9_223_372_036_854, 0, 9_223_372_036_854] {

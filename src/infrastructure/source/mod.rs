@@ -17,45 +17,62 @@ use crate::pipeline::outcome::PipelineOutcome;
 /// A single unit of work dispatched from a [`Source`] into the worker pool.
 #[derive(Debug)]
 pub struct IngestJob {
-    /// Concrete topic that delivered the message.
+    /// Logical topic or stream that delivered the message.
     pub topic: String,
-    /// Raw MQTT payload bytes.
+    /// Raw payload bytes.
     pub payload: Bytes,
-    /// Receive time captured once at MQTT intake, in epoch milliseconds.
+    /// Receive time captured once at intake, in epoch milliseconds.
     pub received_at_ms: i64,
     /// Monotonic intake order used to distinguish messages received in one millisecond.
     pub receive_sequence: u64,
-    /// Whether the broker marked the message as retained.
-    pub retained: bool,
-    /// Transport QoS level of the received MQTT publication.
-    pub qos: u8,
+    /// Optional values captured by the transport for mapping and diagnostic output.
+    pub metadata: SourceMetadata,
+    /// Rejection chosen by the source's admission policy, to be quarantined by the worker.
+    pub rejection: Option<&'static SourceRejection>,
     /// Completion handle for a publication that needs a durable outcome before acknowledgement.
     pub acknowledgement: Option<AckHandle>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct AckKey {
-    pub generation: u64,
-    pub packet_id: u16,
-    pub job_id: u64,
+/// Metadata a source can supply when the transport provides these values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceMetadata {
+    /// Whether the source marked this message as retained.
+    pub retained: Option<bool>,
+    /// Delivery service level recorded for quarantine diagnostics.
+    pub qos: Option<u8>,
 }
 
+/// Static reason for an input rejected by a source's admission policy.
+#[derive(Debug)]
+pub struct SourceRejection(&'static str);
+
+impl SourceRejection {
+    /// Returns the reason recorded on durable quarantine.
+    pub fn reason(&self) -> &'static str {
+        self.0
+    }
+}
+
+/// Fixed-size correlation data interpreted only by the source that issued it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AckReceipt {
-    pub key: AckKey,
+pub(crate) struct CompletionToken(pub [u64; 3]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompletionReceipt {
+    pub token: CompletionToken,
     pub outcome: PipelineOutcome,
 }
 
 /// Reports a pipeline's durable completion back to its input source.
 #[derive(Debug)]
 pub struct AckHandle {
-    key: AckKey,
-    tx: mpsc::Sender<AckReceipt>,
+    token: CompletionToken,
+    tx: mpsc::Sender<CompletionReceipt>,
 }
 
 impl AckHandle {
-    pub(crate) fn new(key: AckKey, tx: mpsc::Sender<AckReceipt>) -> Self {
-        Self { key, tx }
+    pub(crate) fn new(token: CompletionToken, tx: mpsc::Sender<CompletionReceipt>) -> Self {
+        Self { token, tx }
     }
 
     /// Sends the pipeline's completion status to the source.
@@ -63,8 +80,8 @@ impl AckHandle {
     /// Returns `false` if the source is no longer receiving completion reports.
     pub async fn complete(self, outcome: PipelineOutcome) -> bool {
         self.tx
-            .send(AckReceipt {
-                key: self.key,
+            .send(CompletionReceipt {
+                token: self.token,
                 outcome,
             })
             .await
@@ -203,15 +220,47 @@ mod tests {
     #[tokio::test]
     async fn ack_handle_reports_deferred_completion() {
         let (tx, mut rx) = mpsc::channel(1);
-        let key = AckKey {
-            generation: 7,
-            packet_id: 42,
-            job_id: 1,
-        };
+        let token = CompletionToken([7, 42, 1]);
 
         let outcome = PipelineOutcome::Deferred(DeferredReason::PersistenceFailure);
-        assert!(AckHandle::new(key, tx).complete(outcome).await);
-        assert_eq!(rx.recv().await, Some(AckReceipt { key, outcome }));
+        assert!(AckHandle::new(token, tx).complete(outcome).await);
+        assert_eq!(rx.recv().await, Some(CompletionReceipt { token, outcome }));
+    }
+
+    #[tokio::test]
+    async fn source_without_transport_metadata_receives_durable_completion() {
+        let (worker_tx, mut worker_rx) = mpsc::channel(1);
+        let dispatcher = IngestDispatcher::new(vec![worker_tx]);
+        let (completion_tx, mut completion_rx) = mpsc::channel(1);
+        let token = CompletionToken([123, 0, 0]);
+
+        assert!(dispatcher
+            .dispatch(IngestJob {
+                topic: "sample".to_owned(),
+                payload: Bytes::from_static(b"{}"),
+                received_at_ms: 10,
+                receive_sequence: 0,
+                metadata: SourceMetadata::default(),
+                rejection: None,
+                acknowledgement: Some(AckHandle::new(token, completion_tx)),
+            })
+            .is_ok());
+
+        let job = worker_rx.recv().await.expect("admitted sample");
+        assert_eq!(job.metadata, SourceMetadata::default());
+        assert!(
+            job.acknowledgement
+                .expect("source completion handle")
+                .complete(PipelineOutcome::OutputStored)
+                .await
+        );
+        assert_eq!(
+            completion_rx.recv().await,
+            Some(CompletionReceipt {
+                token,
+                outcome: PipelineOutcome::OutputStored,
+            })
+        );
     }
 
     #[tokio::test]
@@ -227,8 +276,11 @@ mod tests {
                     payload: Bytes::from_static(b"{}"),
                     received_at_ms: i,
                     receive_sequence: 0,
-                    retained: i % 2 == 0,
-                    qos: 1,
+                    metadata: SourceMetadata {
+                        retained: Some(i % 2 == 0),
+                        qos: Some(1),
+                    },
+                    rejection: None,
                     acknowledgement: None,
                 })
                 .is_ok());
@@ -240,7 +292,7 @@ mod tests {
                 job.topic,
                 job.received_at_ms,
                 job.receive_sequence,
-                job.retained,
+                job.metadata.retained,
             ));
         }
         let mut received_b = Vec::new();
@@ -249,22 +301,22 @@ mod tests {
                 job.topic,
                 job.received_at_ms,
                 job.receive_sequence,
-                job.retained,
+                job.metadata.retained,
             ));
         }
 
         assert_eq!(
             received_a,
             vec![
-                ("topic/0".to_string(), 0, 0, true),
-                ("topic/2".to_string(), 2, 2, true)
+                ("topic/0".to_string(), 0, 0, Some(true)),
+                ("topic/2".to_string(), 2, 2, Some(true))
             ]
         );
         assert_eq!(
             received_b,
             vec![
-                ("topic/1".to_string(), 1, 1, false),
-                ("topic/3".to_string(), 3, 3, false)
+                ("topic/1".to_string(), 1, 1, Some(false)),
+                ("topic/3".to_string(), 3, 3, Some(false))
             ]
         );
     }
@@ -281,25 +333,21 @@ mod tests {
                 payload: Bytes::from_static(b"{}"),
                 received_at_ms: 10,
                 receive_sequence: 0,
-                retained: false,
-                qos: 1,
+                metadata: SourceMetadata::default(),
+                rejection: None,
                 acknowledgement: None,
             })
             .is_ok());
-        let key = AckKey {
-            generation: 7,
-            packet_id: 42,
-            job_id: 1,
-        };
+        let token = CompletionToken([7, 42, 1]);
         let rejected = dispatcher
             .dispatch(IngestJob {
                 topic: "topic/second".to_string(),
                 payload: Bytes::from_static(b"{}"),
                 received_at_ms: 11,
                 receive_sequence: 0,
-                retained: true,
-                qos: 1,
-                acknowledgement: Some(AckHandle::new(key, ack_tx)),
+                metadata: SourceMetadata::default(),
+                rejection: None,
+                acknowledgement: Some(AckHandle::new(token, ack_tx)),
             })
             .expect_err("full queues must return the unadmitted job");
         assert_eq!(rejected.topic, "topic/second");
@@ -314,8 +362,8 @@ mod tests {
         );
         assert_eq!(
             ack_rx.recv().await,
-            Some(AckReceipt {
-                key,
+            Some(CompletionReceipt {
+                token,
                 outcome: PipelineOutcome::OutputStored,
             })
         );
@@ -342,8 +390,8 @@ mod tests {
                 payload: Bytes::from_static(b"a"),
                 received_at_ms: 1,
                 receive_sequence: 0,
-                retained: false,
-                qos: 1,
+                metadata: SourceMetadata::default(),
+                rejection: None,
                 acknowledgement: None,
             })
             .is_ok());
@@ -353,8 +401,8 @@ mod tests {
                 payload: Bytes::from_static(b"b"),
                 received_at_ms: 2,
                 receive_sequence: 0,
-                retained: false,
-                qos: 1,
+                metadata: SourceMetadata::default(),
+                rejection: None,
                 acknowledgement: None,
             })
             .is_ok());
@@ -365,8 +413,8 @@ mod tests {
                 payload: Bytes::from_static(b"c"),
                 received_at_ms: 3,
                 receive_sequence: 0,
-                retained: false,
-                qos: 1,
+                metadata: SourceMetadata::default(),
+                rejection: None,
                 acknowledgement: None,
             })
             .is_ok());
@@ -397,8 +445,8 @@ mod tests {
                 payload: Bytes::from_static(b"{}"),
                 received_at_ms: 0,
                 receive_sequence: 0,
-                retained: false,
-                qos: 1,
+                metadata: SourceMetadata::default(),
+                rejection: None,
                 acknowledgement: None,
             })
             .is_ok());

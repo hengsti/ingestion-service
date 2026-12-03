@@ -11,6 +11,7 @@
     "device_id": "sample",
     "measurement": "sample",
     "fields": {"reading":{"pointer":"/reading","type":"integer"}},
-    "timestamp": {"source":"received_at"}
+    "timestamp": {"source":"received_at"},
+    "cache": true
   }
 }

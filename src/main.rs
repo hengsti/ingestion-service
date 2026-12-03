@@ -241,11 +241,9 @@ async fn main() -> Result<()> {
             .add_stage(DecodeStage::new())
             .add_stage(ValidateRawStage::new(routes.clone()))
             .add_stage(TelemetryMappingStage::new())
-            .add_stage(ValidateOutputStage::new(encoder.clone()))
+            .add_stage(ValidateOutputStage::new(vec![encoder]))
             .add_stage(CacheUpdateStage::new(app_state.clone()))
-            .add_stage(
-                PersistStage::new(wal.clone(), encoder).with_stop_signal(persistence_stop_rx),
-            )
+            .add_stage(PersistStage::new(vec![wal.clone()]).with_stop_signal(persistence_stop_rx))
             .add_stage(ObserveStage::new())
             .with_failure_stage(DlqPublishStage::new(
                 dlq_publisher,
@@ -284,20 +282,20 @@ async fn main() -> Result<()> {
                 };
 
                 let mut ctx = PipelineContext::new_with_metadata(
-                    job.topic.clone(),
+                    job.topic,
                     job.payload,
                     job.received_at_ms,
-                    job.retained,
+                    job.metadata.retained,
                 );
                 ctx.set_receive_sequence(job.receive_sequence);
-                ctx.set_qos(job.qos);
-                if job.qos == 0 {
-                    ctx.mark_rejection("MQTT QoS 0 is not recoverable by the broker");
+                ctx.set_qos(job.metadata.qos);
+                if let Some(reason) = job.rejection {
+                    ctx.mark_rejection(reason.reason());
                 }
                 let outcome = pipeline.run(&mut ctx).await;
                 if let Some(acknowledgement) = job.acknowledgement {
                     if !acknowledgement.complete(outcome).await {
-                        warn!(topic = %ctx.topic(), "MQTT acknowledgement result could not be returned to source");
+                        warn!(topic = %ctx.topic(), "pipeline outcome could not be returned to source");
                     }
                 }
             }
@@ -592,8 +590,8 @@ mod tests {
             payload: Bytes::from_static(b"{\"device_id\":\"dev-1\"}"),
             received_at_ms: 1,
             receive_sequence: 0,
-            retained: false,
-            qos: 1,
+            metadata: Default::default(),
+            rejection: None,
             acknowledgement: None,
         })
         .unwrap();
@@ -616,8 +614,8 @@ mod tests {
             payload: Bytes::from_static(b"{\"device_id\":\"dev-1\"}"),
             received_at_ms: 1,
             receive_sequence: 0,
-            retained: false,
-            qos: 1,
+            metadata: Default::default(),
+            rejection: None,
             acknowledgement: None,
         })
         .unwrap();
@@ -626,8 +624,8 @@ mod tests {
             payload: Bytes::from_static(b"{\"device_id\":\"dev-2\"}"),
             received_at_ms: 2,
             receive_sequence: 0,
-            retained: true,
-            qos: 1,
+            metadata: Default::default(),
+            rejection: None,
             acknowledgement: None,
         })
         .unwrap();

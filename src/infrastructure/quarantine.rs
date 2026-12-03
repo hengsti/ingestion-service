@@ -31,8 +31,10 @@ struct RejectionEnvelope<'a> {
     raw_payload: &'a [u8],
     reason: &'a str,
     route_id: Option<&'a str>,
-    retained: bool,
-    qos: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qos: Option<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,8 +69,8 @@ pub(crate) struct Rejection<'a> {
     pub raw_payload: &'a [u8],
     pub reason: &'a str,
     pub route_id: Option<&'a str>,
-    pub retained: bool,
-    pub qos: u8,
+    pub retained: Option<bool>,
+    pub qos: Option<u8>,
 }
 
 /// Separate durable journal for rejected input messages.
@@ -344,8 +346,8 @@ fn encode_envelope(
     raw_payload: &[u8],
     reason: &str,
     route_id: Option<&str>,
-    retained: bool,
-    qos: u8,
+    retained: Option<bool>,
+    qos: Option<u8>,
 ) -> Result<Vec<u8>> {
     let reason = bounded_reason(reason);
     let max_payload_bytes = raw_payload
@@ -627,8 +629,8 @@ mod tests {
                 raw_payload: &[0x00, 0x80, 0xff],
                 reason: "schema validation failed",
                 route_id: Some("firmware-sensor"),
-                retained: false,
-                qos: 1,
+                retained: Some(false),
+                qos: Some(1),
             })
             .await
     }
@@ -651,8 +653,8 @@ mod tests {
                 raw_payload: &[0x00, 0x80, 0xff],
                 reason: "payload not utf8",
                 route_id: Some("firmware-sensor"),
-                retained: true,
-                qos: 1,
+                retained: Some(true),
+                qos: Some(1),
             })
             .await?;
         let entry = subscription
@@ -680,8 +682,8 @@ mod tests {
                 raw_payload: &raw_payload,
                 reason: "payload too large",
                 route_id: None,
-                retained: false,
-                qos: 1,
+                retained: Some(false),
+                qos: Some(1),
             })
             .await?;
         let entry = subscription
@@ -700,7 +702,7 @@ mod tests {
     #[test]
     fn test_quarantine_reason_is_capped_on_utf8_boundary() -> anyhow::Result<()> {
         let reason = "é".repeat(3000);
-        let encoded = encode_envelope("topic", 1, b"x", &reason, None, false, 1)?;
+        let encoded = encode_envelope("topic", 1, b"x", &reason, None, Some(false), Some(1))?;
         let envelope: serde_json::Value = serde_json::from_slice(&encoded)?;
 
         assert_eq!(envelope["reason"].as_str().map(str::len), Some(4096));
@@ -713,7 +715,15 @@ mod tests {
         let topic = "\"".repeat(8 * 1024);
         let payload = vec![u8::MAX; 120 * 1024];
 
-        let encoded = encode_envelope(&topic, 1, &payload, &"é".repeat(2048), None, false, 1)?;
+        let encoded = encode_envelope(
+            &topic,
+            1,
+            &payload,
+            &"é".repeat(2048),
+            None,
+            Some(false),
+            Some(1),
+        )?;
         assert!(encoded.len() < 1024 * 1024);
         assert!(encode_envelope(
             "topic",
@@ -721,8 +731,8 @@ mod tests {
             &vec![u8::MAX; 300 * 1024],
             "reason",
             None,
-            false,
-            1
+            Some(false),
+            Some(1)
         )
         .is_err());
         Ok(())
@@ -750,8 +760,8 @@ mod tests {
                     raw_payload: &payload,
                     reason: "invalid",
                     route_id: None,
-                    retained: false,
-                    qos: 1,
+                    retained: Some(false),
+                    qos: Some(1),
                 })
                 .await
             {
@@ -776,7 +786,7 @@ mod tests {
         let topic = "\u{0001}".repeat(65_500);
         let payload = vec![u8::MAX; 65_500];
         let reason = "\u{0001}".repeat(MAX_QUARANTINE_REASON_BYTES);
-        let envelope = encode_envelope(&topic, 1, &payload, &reason, None, false, 1)?;
+        let envelope = encode_envelope(&topic, 1, &payload, &reason, None, Some(false), Some(1))?;
         let event = ExportEvent {
             topic,
             ts_ms: 1,
@@ -1049,8 +1059,8 @@ mod tests {
             &raw_payload,
             "payload not utf8",
             Some("firmware-sensor"),
-            true,
-            1,
+            Some(true),
+            Some(1),
         )?;
         let envelope: serde_json::Value = serde_json::from_slice(&encoded)?;
 

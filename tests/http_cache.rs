@@ -273,7 +273,7 @@ async fn list_state_returns_cached_typed_telemetry() {
                 ("temp_c".to_owned(), TelemetryValue::Float(22.5)),
             ]),
             source_topic: "home/esp32-1/sensor".to_owned(),
-            retained: false,
+            retained: Some(false),
         },
         1_700_000_000_456,
         1,

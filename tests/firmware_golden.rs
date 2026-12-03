@@ -137,7 +137,7 @@ fn cache_record() -> TelemetryRecord {
             ("mqtt_retained".to_owned(), TelemetryValue::Boolean(false)),
         ]),
         source_topic: "smarthome/esp32-1/bme680".to_owned(),
-        retained: false,
+        retained: Some(false),
     }
 }
 

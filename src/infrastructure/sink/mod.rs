@@ -62,6 +62,14 @@ pub trait Sink: Send + Sync {
 /// Implementations must not block or perform I/O — this runs on the pipeline's
 /// hot path, once per message, before the WAL append.
 pub trait Encoder: Send + Sync {
+    /// Checks the backend-specific constraints on the already validated canonical record.
+    ///
+    /// # Errors
+    /// Returns an error when this backend cannot represent the record.
+    fn validate(&self, _record: &TelemetryRecord) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns an allocation-free upper bound for the encoded payload size.
     ///
     /// The bound must cover every byte that `encode` appends for this record,

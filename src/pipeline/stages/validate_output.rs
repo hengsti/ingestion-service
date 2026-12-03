@@ -8,27 +8,28 @@ use tracing::warn;
 
 use crate::{
     calculations::output_can_be_omitted,
-    config::routes::FieldType,
+    config::{routes::FieldType, sinks::MAX_SINKS},
     infrastructure::{
-        router::CompiledRoute, sink::Encoder, wal::codec::wal_record_frame_size_with_target,
+        router::CompiledRoute,
+        sink::Encoder,
+        wal::{codec::wal_record_frame_size_with_target, types::WalEvent},
     },
-    model::messages::telemetry::{validate_line_text, TelemetryRecord, TelemetryValue},
+    model::messages::telemetry::{TelemetryRecord, TelemetryValue},
     pipeline::{
         context::PipelineContext,
         stage::{PipelineStage, StageFlow, StageResult},
-        stages::telemetry_mapping::validate_timestamp_range,
     },
 };
 
 /// Validates the normalized configured record before it reaches persistence.
 pub struct ValidateOutputStage {
-    encoder: Arc<dyn Encoder>,
+    encoders: Vec<Arc<dyn Encoder>>,
 }
 
 impl ValidateOutputStage {
     /// Creates the normalized output validator.
-    pub fn new(encoder: Arc<dyn Encoder>) -> Self {
-        Self { encoder }
+    pub fn new(encoders: Vec<Arc<dyn Encoder>>) -> Self {
+        Self { encoders }
     }
 }
 
@@ -42,21 +43,61 @@ impl PipelineStage for ValidateOutputStage {
         ctx: &'a mut PipelineContext,
     ) -> Pin<Box<dyn Future<Output = StageResult> + Send + 'a>> {
         Box::pin(async move {
-            let validation = validate_record(
-                ctx.route()?,
-                ctx.telemetry_record()?,
-                ctx.topic(),
-                ctx.retained(),
-                self.encoder.as_ref(),
-            );
-            if validation.is_err() {
+            let route = ctx.route()?;
+            let record = ctx.telemetry_record()?;
+            let topic = ctx.topic();
+            if validate_record(route, record, topic, ctx.retained()).is_err() {
                 warn!(
-                    topic = %ctx.topic(),
+                    topic,
                     "normalized output validation failed; marking for quarantine"
                 );
                 ctx.mark_rejection("normalized output validation failed");
                 return Ok(StageFlow::Stop);
             }
+            let mut bounds = [0; MAX_SINKS];
+            for output in route.outputs() {
+                let index = output.sink_index();
+                let encoder = self.encoders.get(index).context("missing output encoder")?;
+                let bound = encoder.encoded_size_upper_bound(record);
+                if encoder.validate(record).is_err()
+                    || wal_record_frame_size_with_target(topic.len(), bound, Some(output.target()))
+                        .is_err()
+                {
+                    warn!(
+                        topic,
+                        "output constraint validation failed; marking for quarantine"
+                    );
+                    ctx.mark_rejection("normalized output validation failed");
+                    return Ok(StageFlow::Stop);
+                }
+                bounds[index] = bound;
+            }
+
+            let ts_ms = chrono::Utc::now().timestamp_millis();
+            let mut prepared = std::array::from_fn(|_| None);
+            for output in route.outputs() {
+                let index = output.sink_index();
+                let bound = bounds[index];
+                let mut payload = String::with_capacity(bound);
+                self.encoders[index].encode(record, &mut payload);
+                if payload.len() > bound
+                    || wal_record_frame_size_with_target(
+                        topic.len(),
+                        payload.len(),
+                        Some(output.target()),
+                    )
+                    .is_err()
+                {
+                    bail!("encoder exceeded the validated WAL frame size");
+                }
+                prepared[index] = Some(WalEvent {
+                    sink_target: Some(output.target().to_owned()),
+                    topic: topic.to_owned(),
+                    ts_ms,
+                    payload,
+                });
+            }
+            ctx.set_prepared_outputs(prepared);
             Ok(StageFlow::Continue)
         })
     }
@@ -66,8 +107,7 @@ fn validate_record(
     route: &CompiledRoute,
     record: &TelemetryRecord,
     topic: &str,
-    retained: bool,
-    encoder: &dyn Encoder,
+    retained: Option<bool>,
 ) -> Result<()> {
     let route_config = route.config();
     if record.route_id != route.id() || record.measurement != route_config.measurement {
@@ -79,7 +119,6 @@ fn validate_record(
     if record.device_id.is_empty() || record.measurement.is_empty() {
         bail!("telemetry record identity and measurement must not be empty");
     }
-    validate_timestamp_range(record.timestamp_ms)?;
 
     let device_tag = record
         .tags
@@ -91,12 +130,10 @@ fn validate_record(
     if record.fields.is_empty() {
         bail!("telemetry record must contain at least one field");
     }
-    match record.fields.get("mqtt_retained") {
-        Some(TelemetryValue::Boolean(value)) if *value == retained => {}
-        Some(TelemetryValue::Boolean(_)) => {
-            bail!("reserved mqtt_retained field does not match intake metadata");
-        }
-        _ => bail!("telemetry record is missing the reserved mqtt_retained boolean field"),
+    match (retained, record.fields.get("mqtt_retained")) {
+        (Some(expected), Some(TelemetryValue::Boolean(value))) if *value == expected => {}
+        (None, None) => {}
+        _ => bail!("reserved mqtt_retained field does not match intake metadata"),
     }
     if record
         .tags
@@ -141,25 +178,13 @@ fn validate_record(
         bail!("telemetry record contains a field not configured by its route");
     }
 
-    for value in record.tags.values() {
-        validate_line_text(value, "tag value")?;
-    }
     for value in record.fields.values() {
-        if let TelemetryValue::String(value) = value {
-            validate_line_text(value, "string field")?;
-        }
         if let TelemetryValue::Float(value) = value {
             if !value.is_finite() {
                 bail!("float fields must be finite");
             }
         }
     }
-    validate_line_text(&record.source_topic, "source topic")?;
-
-    let line_bytes = encoder.encoded_size_upper_bound(record);
-    wal_record_frame_size_with_target(topic.len(), line_bytes, Some(route.sink_target()))
-        .context("rendered telemetry exceeds the WAL reader record limit")?;
-
     if let Some(schema) = route.output_schema() {
         schema.validate(&to_value(record).context("serializing normalized telemetry")?)?;
     }
@@ -209,7 +234,16 @@ mod tests {
         topic: &str,
         retained: bool,
     ) -> Result<()> {
-        super::validate_record(route, record, topic, retained, &InfluxEncoder)
+        use crate::infrastructure::sink::Encoder;
+        super::validate_record(route, record, topic, Some(retained))?;
+        InfluxEncoder.validate(record)?;
+        crate::infrastructure::wal::codec::wal_record_frame_size_with_target(
+            topic.len(),
+            InfluxEncoder.encoded_size_upper_bound(record),
+            Some(route.outputs()[0].target()),
+        )
+        .context("influx payload exceeds WAL limit")?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -221,7 +255,7 @@ mod tests {
         let mut ctx = PipelineContext::new_with_metadata(TOPIC, Vec::<u8>::new(), 1, false);
         ctx.set_route(route);
         ctx.set_telemetry_record(record);
-        let stage = super::ValidateOutputStage::new(Arc::new(InfluxEncoder));
+        let stage = super::ValidateOutputStage::new(vec![Arc::new(InfluxEncoder)]);
 
         let result = stage.run(&mut ctx).await;
 
@@ -297,7 +331,7 @@ mod tests {
                 (reading_key.to_owned(), TelemetryValue::Float(21.5)),
             ]),
             source_topic: TOPIC.to_owned(),
-            retained: false,
+            retained: Some(false),
         };
         Ok((directory, routes, route, record))
     }
@@ -431,9 +465,9 @@ mod tests {
                 ("mqtt_retained".to_owned(), TelemetryValue::Boolean(false)),
             ]),
             source_topic: TOPIC.to_owned(),
-            retained: false,
+            retained: Some(false),
         };
-        let stage = super::ValidateOutputStage::new(Arc::new(InfluxEncoder));
+        let stage = super::ValidateOutputStage::new(vec![Arc::new(InfluxEncoder)]);
         let mut ctx = PipelineContext::new_with_metadata(TOPIC, Vec::<u8>::new(), 1, false);
         ctx.set_route(route);
 

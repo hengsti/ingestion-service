@@ -31,7 +31,6 @@ pub struct CompiledOutput {
 
 impl CompiledOutput {
     /// Index into the configured sink list.
-    #[allow(dead_code, reason = "Named output persistence is wired in issue #59")]
     pub fn sink_index(&self) -> usize {
         self.sink_index
     }
@@ -45,12 +44,15 @@ impl CompiledOutput {
 impl CompiledRoute {
     /// Returns the destination resolved at startup, including the legacy fallback.
     #[must_use]
+    #[allow(
+        dead_code,
+        reason = "Only staged tests still inspect the first output directly"
+    )]
     pub fn sink_target(&self) -> &str {
         self.outputs[0].target()
     }
 
     /// Returns the output bindings compiled in route declaration order.
-    #[allow(dead_code, reason = "Named output persistence is wired in issue #59")]
     pub fn outputs(&self) -> &[CompiledOutput] {
         &self.outputs
     }
@@ -565,7 +567,7 @@ mod configured_route_tests {
                 ("mqtt_retained".to_owned(), TelemetryValue::Boolean(false)),
             ]),
             source_topic: "home/lab/sensor".to_owned(),
-            retained: false,
+            retained: Some(false),
         };
         let calculated = compiled.calculations().apply(record)?;
 

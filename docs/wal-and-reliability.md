@@ -28,6 +28,20 @@ verify the cursor has reached the durable head, and preserve its storage and
 configuration. Use a separate output root for the candidate. A flat pre-cutover
 output WAL is rejected.
 
+Each route validates the canonical record and checks every selected output's encoded
+size, target, and WAL framing before updating the cache or starting an append.
+Each worker holds up to four prepared frames of at most 1 MiB plus framing. The
+worker starts the selected WAL appends concurrently. A pressure retry keeps only
+its unfinished payload in memory. The source receives one durable completion
+after every selected WAL has synced.
+
+Separate journals can retain partial successes. If a failure or shutdown occurs
+after one append syncs, the source replay can append a duplicate to that journal.
+Unacknowledged input only replays the original full destination set when that
+configuration is still active. Quiesce and settle in-flight events under their
+original routes before changing destination sets. The journals hold the already
+prepared outputs and cannot reconstruct an unfinished fan-out by themselves.
+
 The WAL is the service boundary between ingestion and output-sink availability. It lets ingestion continue while the active sink is unavailable, subject to local disk capacity and bounded input queues.
 
 ## Data Stored

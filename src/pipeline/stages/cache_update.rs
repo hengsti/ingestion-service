@@ -99,7 +99,7 @@ mod tests {
                 ("temp_c".to_owned(), TelemetryValue::Float(22.5)),
             ]),
             source_topic: topic.to_owned(),
-            retained: false,
+            retained: Some(false),
         }
     }
 

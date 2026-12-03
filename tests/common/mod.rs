@@ -161,9 +161,9 @@ pub async fn build_pipeline_with_routes_and_encoder(
         .add_stage(DecodeStage::new())
         .add_stage(ValidateRawStage::new(routes))
         .add_stage(TelemetryMappingStage::new())
-        .add_stage(ValidateOutputStage::new(encoder.clone()))
+        .add_stage(ValidateOutputStage::new(vec![encoder]))
         .add_stage(CacheUpdateStage::new(cache.clone()))
-        .add_stage(PersistStage::new(wal, encoder))
+        .add_stage(PersistStage::new(vec![wal]))
         .add_stage(ObserveStage::new())
         .with_failure_stage(DlqPublishStage::new(
             dlq_publisher(),
