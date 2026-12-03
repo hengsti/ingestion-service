@@ -693,8 +693,8 @@ pub async fn build(
     let mut manifest = SubscriptionManifest::open(
         &cfg.wal_dir,
         BrokerIdentity {
-            host: mqtt_cfg.host.clone(),
-            port: mqtt_cfg.port,
+            host: mqtt_cfg.connection.host.clone(),
+            port: mqtt_cfg.connection.port,
             client_id: mqtt_cfg.client_id.clone(),
         },
     )?;
@@ -746,11 +746,12 @@ pub async fn build(
 }
 
 fn mqtt_options(mqtt_cfg: &MqttSourceConfig) -> MqttOptions {
-    let mut options = MqttOptions::new(&mqtt_cfg.client_id, &mqtt_cfg.host, mqtt_cfg.port);
+    let connection = &mqtt_cfg.connection;
+    let mut options = MqttOptions::new(&mqtt_cfg.client_id, &connection.host, connection.port);
     options.set_clean_session(mqtt_cfg.clean_session);
     options.set_max_packet_size(MAX_MQTT_PACKET_BYTES, MAX_MQTT_PACKET_BYTES);
     options.set_manual_acks(true);
-    if let (Some(username), Some(password)) = (&mqtt_cfg.username, &mqtt_cfg.password) {
+    if let (Some(username), Some(password)) = (&connection.username, &connection.password) {
         options.set_credentials(username, password);
     }
     options
@@ -776,7 +777,7 @@ mod tests {
 
     use super::subscriptions::{filter_plan, BrokerIdentity, SubscriptionManifest};
     use super::*;
-    use crate::config::MqttSourceConfig;
+    use crate::config::{MqttConnectionConfig, MqttSourceConfig};
     use crate::pipeline::outcome::{DeferredReason, PipelineOutcome};
 
     #[test]
@@ -1178,10 +1179,12 @@ mod tests {
     #[test]
     fn mqtt_options_apply_the_documented_packet_limit() {
         let options = mqtt_options(&MqttSourceConfig {
-            host: "localhost".to_owned(),
-            port: 1883,
-            username: None,
-            password: None,
+            connection: MqttConnectionConfig {
+                host: "localhost".to_owned(),
+                port: 1883,
+                username: None,
+                password: None,
+            },
             client_id: "test".to_owned(),
             clean_session: true,
         });
@@ -1192,10 +1195,12 @@ mod tests {
     #[test]
     fn mqtt_options_enable_manual_acknowledgements() {
         let options = mqtt_options(&MqttSourceConfig {
-            host: "localhost".to_owned(),
-            port: 1883,
-            username: None,
-            password: None,
+            connection: MqttConnectionConfig {
+                host: "localhost".to_owned(),
+                port: 1883,
+                username: None,
+                password: None,
+            },
             client_id: "test".to_owned(),
             clean_session: false,
         });

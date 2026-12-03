@@ -37,8 +37,8 @@ struct RouteManifest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RouteFamily {
-    routes: Vec<RouteBinding>,
+struct RouteFamily<B> {
+    routes: Vec<B>,
     mapping: serde_json::Map<String, Value>,
 }
 
@@ -49,6 +49,21 @@ struct RouteBinding {
     topic: String,
     #[serde(default, deserialize_with = "deserialize_sink_target")]
     sink_target: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedRouteBinding {
+    id: String,
+    topic: String,
+    outputs: Vec<OutputBinding>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OutputBinding {
+    pub(crate) sink: String,
+    pub(crate) target: String,
 }
 
 /// A single topic route and its payload-to-record mappings.
@@ -246,18 +261,12 @@ pub enum CalculationName {
 
 impl RouteBundle {
     fn validate(&mut self, bundle_path: &Path) -> Result<()> {
-        if !matches!(self.version, 1 | 2) {
-            bail!(
-                "unsupported route bundle version {}; only versions 1 and 2 are supported",
-                self.version
-            );
-        }
         if self.routes.is_empty() {
             bail!("route bundle must contain at least one route");
         }
 
         let bundle_dir = bundle_path.parent().unwrap_or_else(|| Path::new(""));
-        let canonical_root = if self.version == 2 {
+        let canonical_root = if self.version >= 2 {
             Some(fs::canonicalize(if bundle_dir.as_os_str().is_empty() {
                 Path::new(".")
             } else {
@@ -303,6 +312,9 @@ impl RouteBundle {
 impl RouteConfig {
     fn validate(&mut self, bundle_dir: &Path) -> Result<()> {
         self.validate_static()?;
+        if let Some(target) = &self.sink_target {
+            validate_sink_target(target)?;
+        }
         self.schema = resolve_bundle_path(&self.schema, bundle_dir, "schema")?;
         if let Some(output_schema) = &mut self.output_schema {
             *output_schema = resolve_bundle_path(output_schema, bundle_dir, "output_schema")?;
@@ -312,9 +324,6 @@ impl RouteConfig {
     }
 
     pub(crate) fn validate_static(&self) -> Result<()> {
-        if let Some(target) = &self.sink_target {
-            validate_sink_target(target)?;
-        }
         if self.id.is_empty() {
             bail!("route id must not be empty");
         }
@@ -324,15 +333,11 @@ impl RouteConfig {
         if self.measurement.is_empty() {
             bail!("route measurement must not be empty");
         }
-        if self.measurement.starts_with('#') {
-            bail!("route measurement must not start with '#'");
-        }
         if self.fields.is_empty() {
             bail!("route fields must not be empty");
         }
         validate_line_text(&self.id, "route identifier")?;
         validate_line_text(&self.topic, "route topic filter")?;
-        validate_line_text(&self.measurement, "measurement")?;
 
         validate_device_id(&self.device_id)?;
         for (key, value) in &self.tags {
@@ -348,6 +353,29 @@ impl RouteConfig {
         }
         validate_timestamp(&self.timestamp)?;
 
+        Ok(())
+    }
+
+    pub(crate) fn validate_influx_mapping(&self) -> Result<()> {
+        if self.measurement.starts_with('#') {
+            bail!("route measurement must not start with '#'");
+        }
+        validate_line_text(&self.measurement, "measurement")?;
+        for (key, value) in &self.tags {
+            validate_influx_key(key)?;
+            if let TagValue::Static(value) = value {
+                validate_line_text(value, "tag value")?;
+            }
+        }
+        for (key, mapping) in &self.fields {
+            validate_influx_key(key)?;
+            if let Some(Value::String(value)) = &mapping.default {
+                validate_line_text(value, "field default")?;
+            }
+        }
+        if let DeviceIdSource::Fixed(value) = &self.device_id {
+            validate_line_text(value, "device identity")?;
+        }
         Ok(())
     }
 }
@@ -383,7 +411,6 @@ fn validate_device_id(source: &DeviceIdSource) -> Result<()> {
             if value.is_empty() {
                 bail!("device_id fixed value must not be empty");
             }
-            validate_line_text(value, "device identity")?;
         }
         DeviceIdSource::TopicSegment(_) => {}
         DeviceIdSource::Pointer(config) => {
@@ -402,7 +429,6 @@ fn validate_tag_value(value: &TagValue) -> Result<()> {
             if value.is_empty() {
                 bail!("static tag value must not be empty");
             }
-            validate_line_text(value, "tag value")?;
         }
         TagValue::TopicSegment(_) => {}
         TagValue::Pointer(config) => validate_pointer(&config.pointer, "tag pointer")?,
@@ -414,11 +440,15 @@ fn validate_mapping_key(key: &str) -> Result<()> {
     if key.is_empty() {
         bail!("tag and field names must not be empty");
     }
+    if matches!(key, "device_id" | "mqtt_retained") {
+        bail!("tag or field name '{key}' is reserved");
+    }
+    Ok(())
+}
+
+fn validate_influx_key(key: &str) -> Result<()> {
     validate_line_text(key, "tag or field name")?;
-    if matches!(
-        key,
-        "device_id" | "mqtt_retained" | "_field" | "_measurement" | "time"
-    ) {
+    if matches!(key, "_field" | "_measurement" | "time") {
         bail!("tag or field name '{key}' is reserved");
     }
     Ok(())
@@ -435,9 +465,6 @@ fn validate_field_mapping(key: &str, mapping: &FieldMapping) -> Result<()> {
                 "field '{key}' default must be a scalar matching type {:?}",
                 mapping.field_type
             );
-        }
-        if let Value::String(value) = default {
-            validate_line_text(value, "field default")?;
         }
     }
     Ok(())
@@ -554,7 +581,11 @@ fn contained_file(path: &Path, root: &Path, label: &str) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn load_manifest(contents: &str, path: &Path) -> Result<RouteBundle> {
+fn load_manifest<B: serde::de::DeserializeOwned>(
+    contents: &str,
+    path: &Path,
+    mut expand: impl FnMut(B) -> (String, String, Option<String>),
+) -> Result<RouteBundle> {
     let manifest: RouteManifest = serde_json::from_str(contents)?;
     if manifest.route_files.is_empty() {
         bail!("route_files must contain at least one file");
@@ -574,7 +605,7 @@ fn load_manifest(contents: &str, path: &Path) -> Result<RouteBundle> {
         }
         let contents = fs::read_to_string(&file)
             .with_context(|| format!("reading route family '{}'", file.display()))?;
-        let family: RouteFamily = serde_json::from_str(&contents)
+        let family: RouteFamily<B> = serde_json::from_str(&contents)
             .with_context(|| format!("parsing route family '{}'", file.display()))?;
         if family.routes.is_empty() {
             bail!(
@@ -582,7 +613,7 @@ fn load_manifest(contents: &str, path: &Path) -> Result<RouteBundle> {
                 file.display()
             );
         }
-        for key in ["id", "topic", "sink_target"] {
+        for key in ["id", "topic", "sink_target", "outputs"] {
             if family.mapping.contains_key(key) {
                 bail!(
                     "route family '{}' mapping must not define binding property '{key}'",
@@ -593,9 +624,10 @@ fn load_manifest(contents: &str, path: &Path) -> Result<RouteBundle> {
         for (index, binding) in family.routes.into_iter().enumerate() {
             // Only disjoint binding keys are added; RouteConfig owns the mapping contract.
             let mut route = family.mapping.clone();
-            route.insert("id".into(), binding.id.into());
-            route.insert("topic".into(), binding.topic.into());
-            if let Some(target) = binding.sink_target {
+            let (id, topic, target) = expand(binding);
+            route.insert("id".into(), id.into());
+            route.insert("topic".into(), topic.into());
+            if let Some(target) = target {
                 route.insert("sink_target".into(), target.into());
             }
             let context = || format!("route family '{}' binding[{index}]", file.display());
@@ -610,6 +642,22 @@ fn load_manifest(contents: &str, path: &Path) -> Result<RouteBundle> {
         routes,
         schema_resources: manifest.schema_resources,
     })
+}
+
+pub(crate) fn load_v3(path: &Path) -> Result<(RouteBundle, Vec<Vec<OutputBinding>>)> {
+    let contents = fs::read_to_string(path).context("reading INGEST_ROUTES_FILE")?;
+    let version: BundleVersion =
+        serde_json::from_str(&contents).context("reading route version")?;
+    if version.version != 3 {
+        bail!("named outputs require route manifest version 3 and explicit outputs");
+    }
+    let mut outputs = Vec::new();
+    let mut bundle = load_manifest(&contents, path, |binding: NamedRouteBinding| {
+        outputs.push(binding.outputs);
+        (binding.id, binding.topic, None)
+    })?;
+    bundle.validate(path)?;
+    Ok((bundle, outputs))
 }
 
 /// Loads and validates a v1 inline bundle or v2 manifest from a JSON file.
@@ -635,8 +683,10 @@ pub fn load(path: impl AsRef<Path>) -> Result<RouteBundle> {
     let mut bundle = match version.version {
         1 => serde_json::from_str::<RouteBundle>(&contents)
             .with_context(|| format!("parsing route bundle '{}'", path.display()))?,
-        2 => load_manifest(&contents, path)
-            .with_context(|| format!("loading route manifest '{}'", path.display()))?,
+        2 => load_manifest(&contents, path, |binding: RouteBinding| {
+            (binding.id, binding.topic, binding.sink_target)
+        })
+        .with_context(|| format!("loading route manifest '{}'", path.display()))?,
         version => {
             bail!("unsupported route bundle version {version}; only versions 1 and 2 are supported")
         }
@@ -644,6 +694,11 @@ pub fn load(path: impl AsRef<Path>) -> Result<RouteBundle> {
     bundle
         .validate(path)
         .with_context(|| format!("validating route bundle '{}'", path.display()))?;
+    for (index, route) in bundle.routes.iter().enumerate() {
+        route
+            .validate_influx_mapping()
+            .with_context(|| format!("validating routes[{index}]"))?;
+    }
     Ok(bundle)
 }
 

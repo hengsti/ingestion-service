@@ -5,14 +5,17 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 use crate::calculations::CalculationRegistry;
-use crate::config::routes::{DeviceIdSource, FieldType, RouteBundle, RouteConfig, TagValue};
+use crate::config::routes::{
+    DeviceIdSource, FieldType, OutputBinding, RouteBundle, RouteConfig, TagValue,
+};
+use crate::config::sinks::NamedSink;
 use crate::infrastructure::schema::{load_schema_resources, CompiledSchema};
 use crate::model::topic::MqttTopicFilter;
 
 /// An immutable route with schemas and topic filters compiled at startup.
 pub struct CompiledRoute {
     config: RouteConfig,
-    sink_target: Arc<str>,
+    outputs: Vec<CompiledOutput>,
     metric_label: Arc<str>,
     topic_filter: MqttTopicFilter,
     raw_schema: CompiledSchema,
@@ -20,11 +23,36 @@ pub struct CompiledRoute {
     calculations: CalculationRegistry,
 }
 
+/// A selected output resolved to a startup sink index and a literal Influx bucket.
+pub struct CompiledOutput {
+    sink_index: usize,
+    target: Arc<str>,
+}
+
+impl CompiledOutput {
+    /// Index into the configured sink list.
+    #[allow(dead_code, reason = "Named output persistence is wired in issue #59")]
+    pub fn sink_index(&self) -> usize {
+        self.sink_index
+    }
+
+    /// Literal destination validated for the selected backend.
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+}
+
 impl CompiledRoute {
     /// Returns the destination resolved at startup, including the legacy fallback.
     #[must_use]
     pub fn sink_target(&self) -> &str {
-        &self.sink_target
+        self.outputs[0].target()
+    }
+
+    /// Returns the output bindings compiled in route declaration order.
+    #[allow(dead_code, reason = "Named output persistence is wired in issue #59")]
+    pub fn outputs(&self) -> &[CompiledOutput] {
+        &self.outputs
     }
 
     /// Returns this route's configured identifier.
@@ -84,9 +112,86 @@ impl RouteSet {
     /// Returns an error for an invalid DLQ topic, unsupported bundle version, empty route
     /// set, invalid/overlapping filters, invalid sink targets or fallback, DLQ feedback,
     /// or schema compilation failure. Omitted targets inherit `default_target`.
-    pub fn compile(mut bundle: RouteBundle, dlq_topic: &str, default_target: &str) -> Result<Self> {
+    pub fn compile(bundle: RouteBundle, dlq_topic: &str, default_target: &str) -> Result<Self> {
+        if !matches!(bundle.version, 1 | 2) {
+            bail!("unsupported route bundle version {}", bundle.version);
+        }
         crate::config::routes::validate_sink_target(default_target)
             .context("invalid INFLUX_BUCKET fallback")?;
+        let outputs = bundle
+            .routes
+            .iter()
+            .map(|route| {
+                route.validate_influx_mapping()?;
+                let target = route.sink_target.as_deref().unwrap_or(default_target);
+                crate::config::routes::validate_sink_target(target)?;
+                Ok(vec![CompiledOutput {
+                    sink_index: 0,
+                    target: Arc::from(target),
+                }])
+            })
+            .collect::<Result<_>>()?;
+        Self::compile_routes(bundle, outputs, dlq_topic)
+    }
+
+    pub(crate) fn compile_named(
+        bundle: RouteBundle,
+        outputs: Vec<Vec<OutputBinding>>,
+        sinks: &[NamedSink],
+        dlq_topic: &str,
+    ) -> Result<Self> {
+        let outputs = outputs
+            .into_iter()
+            .zip(&bundle.routes)
+            .map(|(bindings, route)| {
+                if bindings.is_empty() || bindings.len() > sinks.len() {
+                    bail!(
+                        "route '{}' must select one or more distinct configured outputs",
+                        route.id
+                    );
+                }
+                let mut seen = [false; crate::config::sinks::MAX_SINKS];
+                bindings
+                    .into_iter()
+                    .map(|binding| {
+                        let index = sinks
+                            .iter()
+                            .position(|sink| sink.id == binding.sink)
+                            .with_context(|| {
+                                format!("route '{}' references an unknown output sink", route.id)
+                            })?;
+                        if std::mem::replace(&mut seen[index], true) {
+                            bail!(
+                                "route '{}' selects sink '{}' more than once",
+                                route.id,
+                                sinks[index].id
+                            );
+                        }
+                        sinks[index]
+                            .backend
+                            .validate_binding(route, &binding.target)
+                            .with_context(|| {
+                                format!(
+                                    "route '{}' target for sink '{}'",
+                                    route.id, sinks[index].id
+                                )
+                            })?;
+                        Ok(CompiledOutput {
+                            sink_index: index,
+                            target: Arc::from(binding.target),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Self::compile_routes(bundle, outputs, dlq_topic)
+    }
+
+    fn compile_routes(
+        mut bundle: RouteBundle,
+        outputs: Vec<Vec<CompiledOutput>>,
+        dlq_topic: &str,
+    ) -> Result<Self> {
         for route in &mut bundle.routes {
             for key in ["house", "room"] {
                 route
@@ -94,12 +199,6 @@ impl RouteSet {
                     .entry(key.to_owned())
                     .or_insert_with(|| TagValue::Static("undefined".to_owned()));
             }
-            route
-                .sink_target
-                .get_or_insert_with(|| default_target.to_owned());
-        }
-        if !matches!(bundle.version, 1 | 2) {
-            bail!("unsupported route bundle version {}", bundle.version);
         }
         if bundle.routes.is_empty() {
             bail!("route bundle must contain at least one route");
@@ -169,15 +268,23 @@ impl RouteSet {
             .routes
             .into_iter()
             .zip(compiled_filters)
-            .map(|(route, (_, topic_filter))| {
+            .zip(outputs)
+            .map(|((route, (_, topic_filter)), outputs)| {
                 let calculations = CalculationRegistry::resolve(&route.calculations, &route.fields)
                     .with_context(|| format!("route '{}' calculations are invalid", route.id))?;
                 for (field, mapping) in &route.fields {
-                    register_field_type(&mut field_types, &route, field, mapping.field_type)?;
+                    register_field_type(
+                        &mut field_types,
+                        &route,
+                        &outputs,
+                        field,
+                        mapping.field_type,
+                    )?;
                 }
                 register_field_type(
                     &mut field_types,
                     &route,
+                    &outputs,
                     "mqtt_retained",
                     FieldType::Boolean,
                 )?;
@@ -185,7 +292,7 @@ impl RouteSet {
                     if route.tags.contains_key(field) {
                         bail!("calculation output '{field}' collides with a telemetry tag");
                     }
-                    register_field_type(&mut field_types, &route, field, field_type)?;
+                    register_field_type(&mut field_types, &route, &outputs, field, field_type)?;
                 }
 
                 let raw_schema = CompiledSchema::compile_with_resources(
@@ -210,12 +317,7 @@ impl RouteSet {
                     Arc::from(route.id.as_str())
                 };
                 Ok(Arc::new(CompiledRoute {
-                    sink_target: Arc::from(
-                        route
-                            .sink_target
-                            .as_deref()
-                            .context("unresolved sink_target")?,
-                    ),
+                    outputs,
                     config: route,
                     metric_label,
                     topic_filter,
@@ -252,29 +354,35 @@ impl RouteSet {
     }
 }
 
+type DestinationField = (usize, Arc<str>, String, String);
+
 fn register_field_type(
-    field_types: &mut HashMap<(Option<String>, String, String), (FieldType, String)>,
+    field_types: &mut HashMap<DestinationField, (FieldType, String)>,
     route: &RouteConfig,
+    outputs: &[CompiledOutput],
     field: &str,
     field_type: FieldType,
 ) -> Result<()> {
-    let key = (
-        route.sink_target.clone(),
-        route.measurement.clone(),
-        field.to_owned(),
-    );
-    if let Some((existing_type, existing_route)) = field_types.get(&key) {
-        if *existing_type != field_type {
-            bail!(
-                "routes '{}' and '{}' declare incompatible types for field '{}' in measurement '{}'",
-                existing_route,
-                route.id,
-                field,
-                route.measurement
-            );
+    for output in outputs {
+        let key = (
+            output.sink_index,
+            Arc::clone(&output.target),
+            route.measurement.clone(),
+            field.to_owned(),
+        );
+        if let Some((existing_type, existing_route)) = field_types.get(&key) {
+            if *existing_type != field_type {
+                bail!(
+                    "routes '{}' and '{}' declare incompatible types for field '{}' in measurement '{}'",
+                    existing_route,
+                    route.id,
+                    field,
+                    route.measurement
+                );
+            }
+        } else {
+            field_types.insert(key, (field_type, route.id.clone()));
         }
-    } else {
-        field_types.insert(key, (field_type, route.id.clone()));
     }
 
     Ok(())

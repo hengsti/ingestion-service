@@ -1,5 +1,7 @@
 /// Versioned route-bundle DTOs and the pure configuration loader.
 pub mod routes;
+/// Named output configuration and side-effect-free preflight.
+pub mod sinks;
 
 use anyhow::{bail, Context, Result};
 use secrecy::SecretString;
@@ -49,27 +51,31 @@ impl OutputSinkKind {
     }
 }
 
-/// MQTT broker connection settings, populated only when `INPUT_SOURCE=mqtt`.
+/// MQTT connection and authentication settings shared by MQTT roles.
 #[derive(Clone)]
-pub struct MqttSourceConfig {
+pub struct MqttConnectionConfig {
     pub host: String,
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
-    pub client_id: String,
-    pub clean_session: bool,
 }
 
-impl fmt::Debug for MqttSourceConfig {
+impl fmt::Debug for MqttConnectionConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // username/password are intentionally omitted to avoid leaking secrets in logs.
-        f.debug_struct("MqttSourceConfig")
+        f.debug_struct("MqttConnectionConfig")
             .field("host", &self.host)
             .field("port", &self.port)
-            .field("client_id", &self.client_id)
-            .field("clean_session", &self.clean_session)
             .finish()
     }
+}
+
+/// MQTT intake settings, populated only when `INPUT_SOURCE=mqtt`.
+#[derive(Clone, Debug)]
+pub struct MqttSourceConfig {
+    pub connection: MqttConnectionConfig,
+    pub client_id: String,
+    pub clean_session: bool,
 }
 
 /// InfluxDB connection settings, populated only when `OUTPUT_SINK=influx`.
@@ -178,10 +184,12 @@ impl Config {
                 let dlq_topic = required_dlq_topic(env_var("MQTT_TOPIC_DLQ"))?;
                 (
                     Some(MqttSourceConfig {
-                        host,
-                        port,
-                        username,
-                        password,
+                        connection: MqttConnectionConfig {
+                            host,
+                            port,
+                            username,
+                            password,
+                        },
                         client_id,
                         clean_session,
                     }),

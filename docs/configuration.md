@@ -67,6 +67,28 @@ persistence/expiry/queue settings are correct, journal storage is writable, or t
 has sufficient capacity. Runtime storage preflight and operational evidence are still required.
 This boundary follows the [side-effect-free preflight contract in issue #41](https://github.com/hengsti/ingestion-service/issues/41).
 
+### Named output configuration
+
+The staged multi-sink compiler accepts a version 3 route manifest and a version 1 sinks
+file. The [named output fixtures](../tests/fixtures/named-outputs) exercise this contract
+with two InfluxDB instances. The coordinated startup and `--check-config` switch is
+tracked in [#60](https://github.com/hengsti/ingestion-service/issues/60).
+
+The sinks file selected by `INGEST_SINKS_FILE` declares one to four instances, including
+instances retained to drain existing output. Each entry supplies `id`, `type` (currently
+`influx`), its HTTP(S) `url`, `org`, `token_env`, and `wal_max_bytes`. Give each instance
+a unique lowercase ID matching `[a-z][a-z0-9_-]{0,63}`. The per-sink byte budget must
+cover the configured segment size and journal headroom. Keep credentials out of JSON and
+URLs. `token_env` names a variable that the candidate process must receive with a nonempty
+token.
+
+For a host preflight, export each referenced token variable into the candidate's process
+environment. For Compose, pass the same variables through the ingest service's
+`env_file` or explicit `environment` entries. Use the same service environment for
+`docker compose run --rm --no-deps ingest /app/smarthome-ingest --check-config`.
+The Compose project `.env` supplies interpolation values. Container injection still
+requires an explicit service setting, including for a one-off candidate.
+
 ## MQTT
 
 The broker variables below are required only when `INPUT_SOURCE=mqtt`. MQTT subscriptions come

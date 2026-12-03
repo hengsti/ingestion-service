@@ -44,6 +44,15 @@ Duplicate IDs, overlapping filters and incompatible field types are checked acro
 The same checks run with `--check-config`. There are extra file reads at startup; the
 compiled per-message path and runtime route storage model are unchanged.
 
+### Named output bindings in v3
+
+The staged v3 compiler uses the same explicit manifest-relative families. Each binding
+requires `id`, `topic`, and a nonempty `outputs` array of `{"sink":"history","target":"sensors"}`
+objects. Every sink must exist in the [sinks file](configuration.md#named-output-configuration).
+Select each sink at most once per binding. InfluxDB targets are explicit bucket names.
+The compiler checks field types within each sink, bucket and measurement. Equal measurement
+and field names can have different types in independent destinations. See the [v3 fixture](../tests/fixtures/named-outputs/routes.json).
+
 ### Migrate v1 to v2
 
 V1 inline bundles remain supported without rewriting them. Migration is optional:
