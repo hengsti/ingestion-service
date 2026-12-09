@@ -366,15 +366,11 @@ target throughput, latency, RSS, disk-rate, backlog-drain, or sustainable-rate v
 are reported. Do not treat x86_64 development or container-test results as ARM64
 performance evidence.
 
-To unblock the comparison, run the same fixed mixed firmware/Zigbee workload on actual
-target ARM64 hardware through both the pre-cutover baseline and unified route path. Keep
-publication rate, route mix/count, payload sizes, outage duration, and sync policy
-identical. Record hardware and OS/kernel, Rust/image revision, exact route/config
-revision, queue capacities and WAL/quarantine budgets, p50/p95 sync-to-ACK latency, RSS,
-disk write rate, and backlog drain rate after the selected outage. A sustainable rate
-requires the backlog to drain without unbounded RSS or queue growth. This project has no
-additional latency SLA. The baseline-versus-unified comparison remains unmeasured until
-that evidence is collected.
+ARM64 benchmarking and target-server verification belong to
+[#67](https://github.com/hengsti/ingestion-service/issues/67). That issue owns the
+reproducible workload, candidate/baseline revisions, production-host measurement, and
+later deployed-functionality verification. This service guide intentionally contains no
+unexecuted performance claims or benchmark procedure.
 
 ## Restart Safely
 
