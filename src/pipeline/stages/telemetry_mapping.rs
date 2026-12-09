@@ -19,8 +19,6 @@ use crate::{
     },
 };
 
-const MAX_INFLUX_TIMESTAMP_MS: i64 = 9_223_372_036_854;
-
 /// Maps the selected route into a typed record and applies its compiled calculations.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TelemetryMappingStage;
@@ -83,8 +81,9 @@ pub fn map_payload(
     payload: &Value,
     topic: &str,
     received_at_ms: i64,
-    retained: bool,
+    retained: impl Into<Option<bool>>,
 ) -> Result<TelemetryRecord> {
+    let retained = retained.into();
     let device_id = map_device_id(&route.device_id, payload, topic)?;
     let timestamp_ms = map_timestamp(&route.timestamp, payload, received_at_ms)?;
     let mut remaining_bytes = MAX_WAL_RECORD_PAYLOAD_BYTES;
@@ -100,7 +99,6 @@ pub fn map_payload(
             .saturating_add(device_id.len())
             .saturating_add(2),
     )?;
-    reserve_mapped_bytes(&mut remaining_bytes, "mqtt_retained".len() + 2)?;
 
     let mut tags = BTreeMap::new();
     for (key, value) in &route.tags {
@@ -147,10 +145,13 @@ pub fn map_payload(
     if fields.is_empty() {
         bail!("route '{}' produced no mapped telemetry fields", route.id);
     }
-    fields.insert(
-        "mqtt_retained".to_owned(),
-        TelemetryValue::Boolean(retained),
-    );
+    if let Some(retained) = retained {
+        reserve_mapped_bytes(&mut remaining_bytes, "mqtt_retained".len() + 2)?;
+        fields.insert(
+            "mqtt_retained".to_owned(),
+            TelemetryValue::Boolean(retained),
+        );
+    }
 
     Ok(TelemetryRecord {
         route_id: route.id.clone(),
@@ -293,7 +294,7 @@ fn map_timestamp(config: &TimestampConfig, payload: &Value, received_at_ms: i64)
             }
         }
     };
-    validate_timestamp_range(timestamp_ms)
+    Ok(timestamp_ms)
 }
 
 fn map_payload_timestamp(config: &TimestampConfig, payload: &Value) -> Result<i64> {
@@ -321,13 +322,6 @@ fn map_payload_timestamp(config: &TimestampConfig, payload: &Value) -> Result<i6
             .as_i64()
             .context("epoch_ms payload timestamp must be a signed integer")?,
     };
-    validate_timestamp_range(timestamp_ms)
-}
-
-pub(crate) fn validate_timestamp_range(timestamp_ms: i64) -> Result<i64> {
-    if !(-MAX_INFLUX_TIMESTAMP_MS..=MAX_INFLUX_TIMESTAMP_MS).contains(&timestamp_ms) {
-        bail!("timestamp_ms is outside the supported Influx timestamp range");
-    }
     Ok(timestamp_ms)
 }
 
@@ -351,11 +345,16 @@ mod tests {
         let routes = RouteSet::compile(
             routes::load(bundle_path)?,
             "smarthome/_dlq/ingest",
-            "test_bucket",
+            &[crate::config::sinks::test_sink()],
         )?;
         let topic = "smarthome/esp32-1/bme680";
         let route = routes.select(topic).expect("configured sensor route");
-        let mut ctx = PipelineContext::new(topic, Vec::<u8>::new());
+        let mut ctx = PipelineContext::new_with_metadata(
+            topic,
+            Vec::<u8>::new(),
+            chrono::Utc::now().timestamp_millis(),
+            false,
+        );
         ctx.set_route(route);
         ctx.set_payload_json(json!({"device_id": "esp32-1"}));
 
@@ -375,6 +374,7 @@ mod tests {
         serde_json::from_value(json!({
             "id": "test-route",
             "topic": "home/+/sensor",
+            "outputs": [{"sink": "history", "target": "test_bucket"}],
             "schema": "sensor.schema.json",
             "device_id": device_id,
             "measurement": "telemetry",
@@ -465,6 +465,7 @@ mod tests {
         let route: RouteConfig = serde_json::from_value(json!({
             "id": "zigbee-climate",
             "topic": "zigbee2mqtt/+/temperature",
+            "outputs": [{"sink": "history", "target": "test_bucket"}],
             "schema": "climate.schema.json",
             "device_id": {"topic_segment": 1},
             "measurement": "climate",
@@ -524,6 +525,7 @@ mod tests {
         let route: RouteConfig = serde_json::from_value(json!({
             "id": "firmware-status",
             "topic": "smarthome/+/status",
+            "outputs": [{"sink": "history", "target": "test_bucket"}],
             "schema": "status.schema.json",
             "device_id": {"pointer": "/device_id"},
             "measurement": "device_status",
@@ -689,14 +691,6 @@ mod tests {
         )
         .is_err());
         assert!(map_payload(&route, &json!({}), "home/lab/sensor", 10, false).is_err());
-        assert!(map_payload(
-            &route,
-            &json!({"value": 1.0}),
-            "home/lab/sensor",
-            MAX_INFLUX_TIMESTAMP_MS + 1,
-            false
-        )
-        .is_err());
         Ok(())
     }
 
@@ -784,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn test_telemetry_mapping_keeps_epoch_milliseconds_and_enforces_range(
+    fn test_telemetry_mapping_keeps_signed_epoch_milliseconds(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let route = route_config(
             json!("device"),
@@ -793,7 +787,7 @@ mod tests {
             empty_tags(),
         )?;
 
-        for timestamp_ms in [-MAX_INFLUX_TIMESTAMP_MS, MAX_INFLUX_TIMESTAMP_MS] {
+        for timestamp_ms in [i64::MIN, i64::MAX] {
             let record = map_payload(
                 &route,
                 &json!({"value": 1.0, "time": timestamp_ms}),
@@ -802,16 +796,6 @@ mod tests {
                 false,
             )?;
             assert_eq!(record.timestamp_ms, timestamp_ms);
-        }
-        for timestamp_ms in [-MAX_INFLUX_TIMESTAMP_MS - 1, MAX_INFLUX_TIMESTAMP_MS + 1] {
-            assert!(map_payload(
-                &route,
-                &json!({"value": 1.0, "time": timestamp_ms}),
-                "home/lab/sensor",
-                10,
-                false
-            )
-            .is_err());
         }
         assert!(map_payload(
             &route,
@@ -942,6 +926,7 @@ mod tests {
         let route: RouteConfig = serde_json::from_value(json!({
             "id": "firmware-sensor",
             "topic": "smarthome/+/sensor",
+            "outputs": [{"sink": "history", "target": "test_bucket"}],
             "schema": "sensor.schema.json",
             "device_id": {"pointer": "/device_id", "topic_segment": 1},
             "measurement": "bme680",

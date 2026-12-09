@@ -1,8 +1,8 @@
 # Synthetic climate route example
 
-This version-1 bundle is a copyable example of one configured route. Its filter,
-schemas, and mappings are in this directory; schema paths are relative to
-`routes.json`.
+This v3 bundle is a copyable example of one configured route. Its filter, schemas,
+and mapping are in this directory; schema paths are relative to `routes.json`. The
+route targets the named sink `history` and bucket `example-sensors`.
 
 | Route setting | Example behavior |
 |---|---|
@@ -45,8 +45,8 @@ credentials, or database tokens.
 
 The preflight reads the same environment variables as service startup. Required
 variables are `INPUT_SOURCE`, `MQTT_HOST`, `MQTT_PORT`, `MQTT_CLIENT_ID`,
-`MQTT_TOPIC_DLQ`, `INGEST_ROUTES_FILE`, `OUTPUT_SINK`, `INFLUX_URL`, `INFLUX_ORG`,
-`INFLUX_BUCKET`, `INFLUX_TOKEN`, `BATCH_SIZE`, `FLUSH_INTERVAL_MS`, `WAL_DIR`,
-`WAL_MAX_BYTES`, `QUARANTINE_DIR`, `QUARANTINE_MAX_BYTES`, `METRICS_BIND`,
+`MQTT_TOPIC_DLQ`, `INGEST_ROUTES_FILE`, `INGEST_SINKS_FILE`, `INGEST_HISTORY_TOKEN`,
+`BATCH_SIZE`, `FLUSH_INTERVAL_MS`, `WAL_DIR`, `QUARANTINE_DIR`,
+`QUARANTINE_MAX_BYTES`, `METRICS_BIND`,
 `CACHE_TTL_MS`, `CACHE_BIND`, and `CACHE_BUFFER`. Optional variables and defaults
 are listed in the [configuration reference](../../../docs/configuration.md).

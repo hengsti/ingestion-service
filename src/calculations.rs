@@ -498,7 +498,7 @@ mod tests {
                 ("pressure_hpa".to_owned(), TelemetryValue::Float(1013.25)),
             ]),
             source_topic: "test/topic".to_owned(),
-            retained: false,
+            retained: Some(false),
         }
     }
 

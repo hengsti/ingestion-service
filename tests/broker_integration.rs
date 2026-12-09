@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::process::Command;
 
 use anyhow::{ensure, Context, Result};
-use smarthome_ingest::{config::routes, infrastructure::router::RouteSet};
+use smarthome_ingest::config::sinks::preflight;
 
 #[path = "common/broker.rs"]
 mod broker;
@@ -76,33 +76,39 @@ fn test_publication_oracle_rejects_omissions_and_unexpected_ids() -> Result<()> 
 }
 
 #[test]
-fn test_synthetic_routes_use_the_scenario_bucket() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    broker::write_routes(directory.path())?;
+fn test_synthetic_routes_use_the_explicit_scenario_bucket() -> Result<()> {
     for bucket in ["scenario-a", "scenario-b"] {
-        let routes = RouteSet::compile(
-            routes::load(directory.path().join("routes.json"))?,
-            "ingest-it/dlq",
-            bucket,
-        )?;
+        let directory = tempfile::tempdir()?;
+        broker::write_routes(directory.path(), bucket)?;
+        let routes = compile_fixture(directory.path())?;
         for filter in routes.subscriptions() {
             let topic = filter.replace('+', "fixture-device");
             let route = routes.select(&topic).context("synthetic route")?;
-            assert_eq!(route.sink_target(), bucket, "route {}", route.id());
+            assert_eq!(route.outputs()[0].target(), bucket, "route {}", route.id());
         }
     }
     Ok(())
 }
 
+fn compile_fixture(
+    dir: &std::path::Path,
+) -> Result<smarthome_ingest::infrastructure::router::RouteSet> {
+    broker::write_sinks(dir, "http://127.0.0.1:8086", None, 16 * 1024 * 1024)?;
+    let (_, routes) = preflight(
+        dir.join("sinks.json"),
+        dir.join("routes.json"),
+        1024 * 1024,
+        "ingest-it/dlq",
+        |_| Some("synthetic-fixture-token".into()),
+    )?;
+    Ok(routes)
+}
+
 #[test]
 fn test_synthetic_routes_preserve_scalar_oracle_and_distinct_point_identities() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    broker::write_routes(dir.path())?;
-    let routes = RouteSet::compile(
-        routes::load(dir.path().join("routes.json"))?,
-        "ingest-it/dlq",
-        "test_bucket",
-    )?;
+    broker::write_routes(dir.path(), "test_bucket")?;
+    let routes = compile_fixture(dir.path())?;
     for (topic, payload) in [
         broker::sensor_payload("fixture-sensor", 1)?,
         broker::status_payload("fixture-status", 2)?,
@@ -117,9 +123,11 @@ fn test_synthetic_routes_preserve_scalar_oracle_and_distinct_point_identities() 
     }
     let bundle: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("routes.json"))?)?;
-    for route in bundle["routes"].as_array().context("fixture routes")? {
-        assert_eq!(route["fields"]["test_id"]["type"], "string");
-        assert!(route["tags"].get("test_id").is_none());
+    for file in bundle["route_files"].as_array().context("fixture routes")? {
+        let family = broker::read_json(dir.path().join(file.as_str().context("fixture path")?))?;
+        let mapping = &family["mapping"];
+        assert_eq!(mapping["fields"]["test_id"]["type"], "string");
+        assert!(mapping["tags"].get("test_id").is_none());
     }
     let (_, first) = broker::sensor_payload("fixture-sensor", 1)?;
     let (_, second) = broker::sensor_payload("fixture-sensor", 2)?;
@@ -139,6 +147,7 @@ fn test_compose_stack_is_isolated_and_uses_deployment_images() -> Result<()> {
         .env("INGEST_IT_MQTT_PORT", "0")
         .env("INGEST_IT_EMQX_API_PORT", "0")
         .env("INGEST_IT_INFLUX_PORT", "0")
+        .env("INGEST_IT_INFLUX_MIRROR_PORT", "0")
         .args([
             "compose",
             "-f",
@@ -154,7 +163,11 @@ fn test_compose_stack_is_isolated_and_uses_deployment_images() -> Result<()> {
         serde_json::from_str(&output).context("parse integration Compose")?;
     assert_eq!(stack["services"]["emqx"]["image"], "emqx/emqx:6.3.1");
     assert_eq!(stack["services"]["influxdb"]["image"], "influxdb:2.7");
-    for service in ["emqx", "influxdb"] {
+    assert_eq!(
+        stack["services"]["influxdb-mirror"]["image"],
+        "influxdb:2.7"
+    );
+    for service in ["emqx", "influxdb", "influxdb-mirror"] {
         assert!(stack["services"][service].get("container_name").is_none());
         for port in stack["services"][service]["ports"]
             .as_array()
@@ -368,8 +381,14 @@ async fn test_firmware_sensor_happy_path_observes_subscriber_ack_and_written_fie
             &BTreeSet::new(),
         )?;
         harness.stop()?;
-        assert!(harness.dir.join("wal").join("commit.cursor").is_file());
-        assert!(harness.journal_evidence()?.contains("wal/commit.cursor:"));
+        assert!(harness
+            .dir
+            .join(broker::HISTORY_JOURNAL)
+            .join("commit.cursor")
+            .is_file());
+        assert!(harness
+            .journal_evidence()?
+            .contains("wal/history/commit.cursor:"));
         Ok(())
     }
     .await;
@@ -436,10 +455,14 @@ async fn test_crash_windows_preserve_publication_ids_with_expected_replay() -> R
                 }
                 if barrier != "after_sync" {
                     assert!(harness.output_ids(&device).await?.is_empty());
-                    assert!(!harness.dir.join("wal").join("commit.cursor").exists());
+                    assert!(!harness
+                        .dir
+                        .join(broker::HISTORY_JOURNAL)
+                        .join("commit.cursor")
+                        .exists());
                 }
                 harness.stop()?;
-                let records = harness.journal_records("wal")?;
+                let records = harness.journal_records(broker::HISTORY_JOURNAL)?;
                 if barrier == "before_append" {
                     assert!(
                         records.is_empty(),
@@ -498,16 +521,16 @@ async fn test_arbitrary_topic_contract_changes_without_rebuilding_binary() -> Re
     let result = async {
         let device = harness.device_id("configured");
         let topic = format!("laboratory/main-house/kitchen/{device}");
-        let path = harness.dir.join("routes.json");
+        let path = broker::sensor_family(&harness.dir);
         let mut bundle: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         bundle["routes"][0]["topic"] = json!("laboratory/+/+/+");
-        bundle["routes"][0]["device_id"] = json!({"topic_segment": 3});
-        bundle["routes"][0]["tags"]["house"] = json!({"topic_segment": 1});
-        bundle["routes"][0]["tags"]["room"] = json!({"topic_segment": 2});
-        bundle["routes"][0]["measurement"] = json!("contract_a");
-        bundle["routes"][0]
+        bundle["mapping"]["device_id"] = json!({"topic_segment": 3});
+        bundle["mapping"]["tags"]["house"] = json!({"topic_segment": 1});
+        bundle["mapping"]["tags"]["room"] = json!({"topic_segment": 2});
+        bundle["mapping"]["measurement"] = json!("contract_a");
+        bundle["mapping"]
             .as_object_mut()
-            .context("route")?
+            .context("route mapping")?
             .remove("output_schema");
         std::fs::write(&path, serde_json::to_vec(&bundle)?)?;
         harness.start(None)?;
@@ -522,10 +545,10 @@ async fn test_arbitrary_topic_contract_changes_without_rebuilding_binary() -> Re
         assert_field(&fields, "temp_c", "22.5", "double")?;
         harness.stop()?;
 
-        bundle["routes"][0]["measurement"] = json!("contract_b");
-        bundle["routes"][0]["fields"]["temp_c"]["pointer"] = json!("/data/rel_hum_perc");
-        bundle["routes"][0]["calculations"] = json!(["dew_point"]);
-        bundle["routes"][0]["output_schema"] = json!("contract.output.json");
+        bundle["mapping"]["measurement"] = json!("contract_b");
+        bundle["mapping"]["fields"]["temp_c"]["pointer"] = json!("/data/rel_hum_perc");
+        bundle["mapping"]["calculations"] = json!(["dew_point"]);
+        bundle["mapping"]["output_schema"] = json!("contract.output.json");
         std::fs::write(
             harness.dir.join("contract.output.json"),
             serde_json::to_vec(&json!({
@@ -534,7 +557,7 @@ async fn test_arbitrary_topic_contract_changes_without_rebuilding_binary() -> Re
                 "required":["measurement"]
             }))?,
         )?;
-        let schema_path = harness.dir.join("schemas").join("sensor.schema.json");
+        let schema_path = harness.dir.join("schemas/esp32-bme680/sensor.schema.json");
         let mut schema: Value = serde_json::from_slice(&std::fs::read(&schema_path)?)?;
         schema["allOf"][1]["properties"]["data"]["properties"]["temp_c"]["minimum"] = json!(30);
         std::fs::write(&schema_path, serde_json::to_vec(&schema)?)?;
@@ -645,7 +668,7 @@ async fn test_reconnect_discards_stale_receipts_and_locally_queued_acknowledgeme
 #[tokio::test]
 #[ignore = "requires the isolated stack and debug integration-test-hooks build"]
 async fn test_tiny_input_and_writer_queues_recover_every_publication_id() -> Result<()> {
-    for barrier in ["before_append", "wal_write"] {
+    for barrier in ["before_append", "history_write"] {
         let mut harness = broker::Harness::connect().await?;
         let result = async {
             harness.start_with_env(
@@ -802,11 +825,11 @@ async fn test_invalid_inputs_are_quarantined_before_ack_and_survive_restart() ->
 #[ignore = "requires the isolated EMQX/InfluxDB Compose stack"]
 async fn test_journal_write_and_sync_failures_leave_input_unacknowledged() -> Result<()> {
     use serde_json::{json, Value};
-    for journal in ["wal", "quarantine"] {
+    for journal in ["history", "quarantine"] {
         for step in ["write", "sync"] {
             let mut harness = broker::Harness::connect().await?;
             let result = async {
-                let barrier = if journal == "wal" {
+                let barrier = if journal == "history" {
                     "before_append"
                 } else {
                     "before_quarantine"
@@ -828,9 +851,13 @@ async fn test_journal_write_and_sync_failures_leave_input_unacknowledged() -> Re
                     .trace()?
                     .lines()
                     .any(|line| line.starts_with("puback ")));
-                assert!(!harness.dir.join("wal").join("commit.cursor").exists());
+                assert!(!harness
+                    .dir
+                    .join(broker::HISTORY_JOURNAL)
+                    .join("commit.cursor")
+                    .exists());
                 harness.stop()?;
-                if journal == "wal" {
+                if journal == "history" {
                     assert!(
                         harness.journal_records("quarantine")?.is_empty(),
                         "operational I/O failures must not become input rejections"
@@ -841,7 +868,7 @@ async fn test_journal_write_and_sync_failures_leave_input_unacknowledged() -> Re
                 harness.wait_ready().await?;
                 harness.wait_subscriber_ack(1).await?;
                 let mut rejected = BTreeSet::new();
-                if journal == "wal" {
+                if journal == "history" {
                     harness.query_fields(&format!("{device}-1")).await?;
                 }
                 let output = harness.output_ids(&device).await?;
@@ -877,20 +904,17 @@ async fn test_output_capacity_reclaims_without_new_input_and_retries_failed_dele
     for failed_deletion in [false, true] {
         let mut harness = broker::Harness::connect().await?;
         let result = async {
-            let path = harness.dir.join("routes.json");
+            let path = broker::sensor_family(&harness.dir);
             let mut bundle: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-            bundle["routes"][0]
+            bundle["mapping"]
                 .as_object_mut()
-                .context("route")?
+                .context("route mapping")?
                 .remove("output_schema");
-            bundle["routes"][0]["measurement"] = json!("synthetic_pressure");
-            bundle["routes"][0]["fields"]["padding"] =
-                json!({"pointer":"/padding","type":"string"});
+            bundle["mapping"]["measurement"] = json!("synthetic_pressure");
+            bundle["mapping"]["fields"]["padding"] = json!({"pointer":"/padding","type":"string"});
             std::fs::write(path, serde_json::to_vec(&bundle)?)?;
-            harness.start_with_env(
-                Some("before_sink"),
-                &[("WAL_MAX_BYTES", "2228224"), ("WAL_SEGMENT_BYTES", "65536")],
-            )?;
+            harness.wal_max_bytes = 2_228_224;
+            harness.start_with_env(Some("before_sink"), &[("WAL_SEGMENT_BYTES", "65536")])?;
             harness.wait_ready().await?;
             let device = harness.device_id("capacity");
             let expected: BTreeSet<_> = (1..=24).map(|i| format!("{device}-{i}")).collect();
@@ -906,8 +930,8 @@ async fn test_output_capacity_reclaims_without_new_input_and_retries_failed_dele
                 }
             }
             harness.wait_unready().await?;
-            assert!(read_cursor(&harness.dir.join("wal"))?.is_none());
-            let fault = harness.dir.join("wal_delete.fail");
+            assert!(read_cursor(&harness.dir.join(broker::HISTORY_JOURNAL))?.is_none());
+            let fault = harness.dir.join("history_delete.fail");
             if failed_deletion {
                 std::fs::write(&fault, [])?;
             }
@@ -916,7 +940,7 @@ async fn test_output_capacity_reclaims_without_new_input_and_retries_failed_dele
                 harness
                     .wait_metric("wal_forwarder_commit_retry_total", 1.0)
                     .await?;
-                let cursor = read_cursor(&harness.dir.join("wal"))?;
+                let cursor = read_cursor(&harness.dir.join(broker::HISTORY_JOURNAL))?;
                 let metrics = harness.metrics().await?;
                 let delivered = metrics
                     .lines()
@@ -926,7 +950,10 @@ async fn test_output_capacity_reclaims_without_new_input_and_retries_failed_dele
                 harness
                     .wait_metric("wal_forwarder_commit_retry_total", 2.0)
                     .await?;
-                assert_eq!(read_cursor(&harness.dir.join("wal"))?, cursor);
+                assert_eq!(
+                    read_cursor(&harness.dir.join(broker::HISTORY_JOURNAL))?,
+                    cursor
+                );
                 assert!(
                     harness
                         .metrics()
@@ -1023,7 +1050,7 @@ async fn test_durable_reader_gaps_fail_closed_before_later_records() -> Result<(
             }
             harness.wait_barrier("before_read").await?;
             harness.wait_subscriber_ack(2).await?;
-            let dir = harness.dir.join("wal");
+            let dir = harness.dir.join(broker::HISTORY_JOURNAL);
             let path = segment::segment_path(&dir, segment::list_segments(&dir)?[0]);
             let saved = std::fs::read(&path)?;
             let cursor = read_cursor(&dir)?;
@@ -1084,7 +1111,7 @@ async fn test_resumed_session_reconciles_routes_and_quarantines_queued_removed_t
         let device = harness.device_id("route-change");
         let a = format!("laboratory/{device}/a");
         let b = format!("laboratory/{device}/b");
-        let path = harness.dir.join("routes.json");
+        let path = broker::sensor_family(&harness.dir);
         let mut bundle: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         let mut route = bundle["routes"][0].clone();
         route["topic"] = json!(a);
@@ -1279,7 +1306,7 @@ async fn test_sink_outage_auth_and_missing_bucket_retain_output_until_repair() -
                 harness.use_owned_bucket("missing");
             }
             let overrides = if failure == "auth" {
-                vec![("INFLUX_TOKEN", "synthetic-invalid-token")]
+                vec![(broker::TOKEN_ENV, "synthetic-invalid-token")]
             } else {
                 vec![]
             };
@@ -1296,10 +1323,14 @@ async fn test_sink_outage_auth_and_missing_bucket_retain_output_until_repair() -
                 .wait_metric("wal_forwarder_retry_total", 1.0)
                 .await?;
             ensure!(
-                !harness.dir.join("wal").join("commit.cursor").exists(),
+                !harness
+                    .dir
+                    .join(broker::HISTORY_JOURNAL)
+                    .join("commit.cursor")
+                    .exists(),
                 "failed sink advanced cursor"
             );
-            let retained = harness.journal_records("wal")?;
+            let retained = harness.journal_records(broker::HISTORY_JOURNAL)?;
             ensure!(retained.len() == 1, "failed sink did not retain one record");
             ensure!(
                 retained[0].payload.contains(&format!("{device}-1")),
@@ -1342,6 +1373,84 @@ async fn test_sink_outage_auth_and_missing_bucket_retain_output_until_repair() -
 
 #[tokio::test]
 #[ignore = "requires the isolated stack and debug integration-test-hooks build"]
+async fn test_two_influx_outputs_drain_independently_during_outage_and_shutdown() -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    use smarthome_ingest::infrastructure::wal::cursor::read_cursor;
+
+    let mut harness = broker::Harness::connect().await?;
+    let mut mirror_paused = false;
+    let result = async {
+        let history = harness.dir.join(broker::HISTORY_JOURNAL);
+        let mirror = harness.dir.join(broker::MIRROR_JOURNAL);
+        harness.enable_mirror()?;
+        harness.start_with_env(
+            None,
+            &[("BATCH_SIZE", "2"), ("FLUSH_INTERVAL_MS", "600000")],
+        )?;
+        harness.wait_ready().await?;
+        harness.pause_mirror()?;
+        mirror_paused = true;
+
+        let device = harness.device_id("multi-sink");
+        for sequence in 1..=2 {
+            let (topic, raw) = broker::sensor_payload(&device, sequence)?;
+            harness.publish(&topic, raw).await?;
+        }
+        harness.wait_subscriber_ack(2).await?;
+        harness.wait_committed(2).await?;
+        harness
+            .wait_metric("wal_forwarder_retry_total", 1.0)
+            .await?;
+        harness.wait_ready().await?;
+        let before_shutdown = read_cursor(&history)?.context("healthy cursor before shutdown")?;
+        assert!(read_cursor(&mirror)?.is_none());
+        assert_eq!(
+            harness.output_ids(&device).await?,
+            (1..=2).map(|id| format!("{device}-{id}")).collect()
+        );
+
+        // The timer is far away and one record cannot fill the healthy batch.
+        let (topic, raw) = broker::sensor_payload(&device, 3)?;
+        harness.publish(&topic, raw).await?;
+        harness.wait_subscriber_ack(3).await?;
+        assert_eq!(read_cursor(&history)?, Some(before_shutdown));
+        assert_eq!(harness.journal_records(broker::MIRROR_JOURNAL)?.len(), 3);
+        let shutdown = Instant::now();
+        harness.request_shutdown()?;
+        harness.wait_exit().await?;
+        ensure!(
+            shutdown.elapsed() < Duration::from_secs(7),
+            "shared shutdown deadline exceeded"
+        );
+        let healthy_final = read_cursor(&history)?.context("healthy cursor after shutdown")?;
+        assert!(healthy_final > before_shutdown);
+        harness.query_fields(&format!("{device}-3")).await?;
+        assert!(read_cursor(&mirror)?.is_none());
+
+        harness.start_with_env(None, &[("BATCH_SIZE", "2"), ("FLUSH_INTERVAL_MS", "50")])?;
+        harness.wait_ready().await?;
+        assert_eq!(read_cursor(&history)?, Some(healthy_final));
+        harness.resume_mirror()?;
+        mirror_paused = false;
+        harness.wait_committed(3).await?;
+        assert!(read_cursor(&mirror)?.is_some());
+        assert_eq!(read_cursor(&history)?, Some(healthy_final));
+        for sequence in 1..=3 {
+            let id = format!("{device}-{sequence}");
+            assert_field(&harness.query_mirror(&id).await?, "test_id", &id, "string")?;
+        }
+        Ok(())
+    }
+    .await;
+    if mirror_paused {
+        harness.resume_mirror()?;
+    }
+    harness.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated stack and debug integration-test-hooks build"]
 async fn test_partial_influx_acceptance_keeps_whole_mixed_batch_replayable() -> Result<()> {
     let mut harness = broker::Harness::connect().await?;
     let result = async {
@@ -1362,30 +1471,30 @@ async fn test_partial_influx_acceptance_keeps_whole_mixed_batch_replayable() -> 
         harness.publish(&topic, raw).await?;
         harness.wait_subscriber_ack(2).await?;
         harness.wait_barrier("before_sink").await?;
-        let retained = harness.journal_records("wal")?;
+        let retained = harness.journal_records(broker::HISTORY_JOURNAL)?;
         assert_eq!(retained.len(), 2);
         harness.release("before_sink")?;
         harness.wait_metric("wal_forwarder_retry_total", 1.0).await?;
         // Influx's 422 accepts the good point, but the WAL must retain both.
         harness.query_fields(&format!("{sensor}-1")).await?;
         assert_eq!(harness.output_ids(&zigbee).await?, BTreeSet::new());
-        assert!(!harness.dir.join("wal").join("commit.cursor").exists());
+        assert!(!harness.dir.join(broker::HISTORY_JOURNAL).join("commit.cursor").exists());
         assert_eq!(
-            harness.journal_records("wal")?.iter().map(|e| &e.payload).collect::<Vec<_>>(),
+            harness.journal_records(broker::HISTORY_JOURNAL)?.iter().map(|e| &e.payload).collect::<Vec<_>>(),
             retained.iter().map(|e| &e.payload).collect::<Vec<_>>()
         );
         harness.stop()?;
-        // Changing the fallback cannot retarget records already persisted in the WAL.
-        harness.use_owned_bucket("new-default");
+        // Editing route targets cannot retarget records already persisted in the WAL.
+        harness.use_owned_bucket("new-target");
         harness.create_bucket().await?;
         harness.start_with_env(None, &[("BATCH_SIZE", "2"), ("FLUSH_INTERVAL_MS", "1000")])?;
         harness.wait_ready().await?;
         harness.wait_metric("wal_forwarder_retry_total", 1.0).await?;
         assert_eq!(harness.output_ids(&sensor).await?, BTreeSet::new());
         assert_eq!(harness.output_ids(&zigbee).await?, BTreeSet::new());
-        assert!(!harness.dir.join("wal").join("commit.cursor").exists());
+        assert!(!harness.dir.join(broker::HISTORY_JOURNAL).join("commit.cursor").exists());
         assert_eq!(
-            harness.journal_records("wal")?.iter().map(|e| (&e.sink_target, &e.payload)).collect::<Vec<_>>(),
+            harness.journal_records(broker::HISTORY_JOURNAL)?.iter().map(|e| (&e.sink_target, &e.payload)).collect::<Vec<_>>(),
             retained.iter().map(|e| (&e.sink_target, &e.payload)).collect::<Vec<_>>()
         );
         harness.use_owned_bucket("poison");
@@ -1450,9 +1559,9 @@ async fn test_colliding_influx_point_identity_merges_fields_and_overwrites_test_
     use serde_json::{json, Value};
     let mut harness = broker::Harness::connect().await?;
     let result = async {
-        let path = harness.dir.join("routes.json");
+        let path = broker::sensor_family(&harness.dir);
         let mut bundle: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        bundle["routes"][0]["fields"]["first_only"] =
+        bundle["mapping"]["fields"]["first_only"] =
             json!({"pointer":"/first_only","type":"string","optional":true});
         std::fs::write(path, serde_json::to_vec(&bundle)?)?;
         harness.start(None)?;

@@ -1,6 +1,6 @@
 # smarthome-ingest
 
-Performance-focused Rust service for ingesting smart home telemetry from a configurable input source (MQTT today), validating and mapping it through a configured route, durably staging typed sink output in a local write-ahead log (WAL), and forwarding batches to the configured output sink (InfluxDB v2 today).
+Performance-focused Rust service for ingesting smart-home telemetry from MQTT, validating and mapping it through a configured route, durably staging each selected output in its own write-ahead log (WAL), and forwarding batches independently to named outputs (InfluxDB v2 today).
 
 Deterministically invalid messages are durably quarantined before a supplementary DLQ
 publication on the active input source (MQTT today). Cache-enabled route state is exposed
@@ -15,8 +15,8 @@ through HTTP and Server-Sent Events (SSE), and Prometheus metrics are available 
 - Consumes configured telemetry routes via a swappable input source (only MQTT is implemented today, selected with `INPUT_SOURCE`).
 - Validates raw JSON and normalized records with schemas loaded from the route bundle.
 - Maps publisher payloads into typed telemetry records and applies configured calculations.
-- Writes a pre-rendered wire-format payload to a local WAL via a swappable output sink (only InfluxDB is implemented today, selected with `OUTPUT_SINK`).
-- Retries transient InfluxDB failures without advancing the WAL cursor.
+- Writes each selected output's pre-rendered payload to its independent local WAL; named output instances are configured in `INGEST_SINKS_FILE`.
+- Retries InfluxDB failures without advancing that output's WAL cursor.
 - Quarantines deterministic rejection before supplementary DLQ publication; operational
   failures remain unacknowledged for retry instead of being called invalid input.
 - Serves latest state for cache-enabled routes over HTTP and SSE.
@@ -26,15 +26,16 @@ through HTTP and Server-Sent Events (SSE), and Prometheus metrics are available 
 
 ```mermaid
 graph LR
-    CFG[Configured route bundle] --> MQTT[Subscriptions + route selection]
+    CFG[Route bundle + named sinks] --> MQTT[Subscriptions + route selection]
     MQTT --> Q[Bounded worker queues]
     Q --> W[Worker pool]
     W --> P[Pipeline stages]
-    P -->|valid| WAL[Write-ahead log]
+    P -->|valid| FAN[Fan out to selected outputs]
+    FAN --> WAL1[Output WAL]
     P -->|rejected| QJ[Quarantine journal]
     QJ --> DLQ[Supplementary DLQ publish]
-    WAL --> F[WAL forwarder]
-    F -->|batched writes| IDB[(InfluxDB v2)]
+    WAL1 --> F[Independent WAL forwarders]
+    F -->|batched writes| IDB[(Named InfluxDB outputs)]
     P --> CACHE[Latest-state cache]
     CACHE --> HTTP[HTTP + SSE API]
     P --> METRICS[Prometheus metrics]
@@ -44,10 +45,12 @@ For the full design, see [docs/architecture.md](docs/architecture.md) and [docs/
 
 ## Quick Start
 
-The service requires an input source (MQTT today), InfluxDB v2, and separate writable WAL and
-quarantine directories.
+The service requires MQTT, at least one named output, a writable output-WAL root, and a
+separate writable quarantine directory. Each output gets its own WAL and byte budget.
 
-Set the required environment:
+For a local process, copy `config/sinks.json` to `./data/sinks.local.json`, set its InfluxDB
+URL to the reachable local endpoint, and provide the token environment variable named by
+`token_env`. Then set the required environment:
 
 ```bash
 INPUT_SOURCE=mqtt
@@ -56,15 +59,11 @@ MQTT_PORT=1883
 MQTT_CLIENT_ID=smarthome-ingest
 MQTT_TOPIC_DLQ=smarthome/_dlq/ingest
 INGEST_ROUTES_FILE=./config/routes.json
-OUTPUT_SINK=influx
-INFLUX_URL=http://localhost:8086
-INFLUX_ORG=smarthome
-INFLUX_BUCKET=sensors
-INFLUX_TOKEN=change-me
+INGEST_SINKS_FILE=./data/sinks.local.json
+INGEST_HISTORY_TOKEN=change-me
 BATCH_SIZE=500
 FLUSH_INTERVAL_MS=1000
 WAL_DIR=./data/wal
-WAL_MAX_BYTES=268435456
 QUARANTINE_DIR=./data/quarantine
 QUARANTINE_MAX_BYTES=268435456
 METRICS_BIND=0.0.0.0:9090
@@ -72,6 +71,10 @@ CACHE_BIND=0.0.0.0:8085
 CACHE_TTL_MS=60000
 CACHE_BUFFER=1024
 ```
+
+The shipped `config/sinks.json` points to the Compose hostname `influxdb`. For a local
+process, use a local sinks file with the correct InfluxDB URL, organization, token environment
+variable, and per-output `wal_max_bytes`. Routes must declare explicit sink IDs and targets.
 
 Run locally:
 
@@ -95,8 +98,9 @@ A complete walkthrough is available in [docs/tutorial.md](docs/tutorial.md).
 For Docker Compose (standalone or in the Server stack), use [`compose.yaml`](compose.yaml). See [docs/operations.md](docs/operations.md#run-with-docker-compose).
 
 The Docker image healthcheck probes `http://localhost:8085/healthz`, so set `CACHE_BIND=0.0.0.0:8085` when running the container.
-The image includes the default v2 manifest, route-family files and schemas under `/app/config`.
-Existing v1 inline bundles remain supported. See [bundle structure and migration](docs/messages-and-routing.md#bundle-files).
+The image includes the v3 route manifest, named sinks file, route-family files and schemas
+under `/app/config`. Older v1 and v2 route bundles and global `OUTPUT_SINK`/`INFLUX_*`
+settings are not supported. See [bundle structure and migration](docs/messages-and-routing.md#bundle-files).
 
 ```bash
 docker build -t smarthome-ingest .
@@ -104,6 +108,7 @@ docker build -t smarthome-ingest .
 
 ```bash
 docker run --rm \
+  --env-file ./.env \
   -p 8085:8085 \
   -p 9090:9090 \
   -e INPUT_SOURCE=mqtt \
@@ -112,15 +117,10 @@ docker run --rm \
   -e MQTT_CLIENT_ID=smarthome-ingest \
   -e MQTT_TOPIC_DLQ=smarthome/_dlq/ingest \
   -e INGEST_ROUTES_FILE=/app/config/routes.json \
-  -e OUTPUT_SINK=influx \
-  -e INFLUX_URL=http://host.docker.internal:8086 \
-  -e INFLUX_ORG=smarthome \
-  -e INFLUX_BUCKET=sensors \
-  -e INFLUX_TOKEN=change-me \
+  -e INGEST_SINKS_FILE=/app/config/sinks.json \
   -e BATCH_SIZE=500 \
   -e FLUSH_INTERVAL_MS=1000 \
   -e WAL_DIR=/data/wal \
-  -e WAL_MAX_BYTES=268435456 \
   -e QUARANTINE_DIR=/data/quarantine \
   -e QUARANTINE_MAX_BYTES=268435456 \
   -e METRICS_BIND=0.0.0.0:9090 \
@@ -129,8 +129,13 @@ docker run --rm \
   -e CACHE_BUFFER=1024 \
   -v smarthome-ingest-wal:/data/wal \
   -v smarthome-ingest-quarantine:/data/quarantine \
+  -v "$PWD/config:/app/config:ro" \
   smarthome-ingest
 ```
+
+For direct Docker runs, configure the sinks file's endpoint for the container's network
+(for example, `host.docker.internal`) and put its `token_env` value in the protected `.env`
+file. Do not put credentials in the sinks or route files.
 
 ## Documentation
 

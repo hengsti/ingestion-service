@@ -19,37 +19,44 @@ MQTT connectivity, writable storage, or database delivery.
 ### `GET /readyz`
 
 Returns `200` only when intake is active, MQTT subscriptions have been reconciled with
-matching QoS 1 acknowledgements, all workers and the forwarder are alive, bounded
-admission is available, and both journal writers are writable with room for a
-maximum-sized record. Reader failure or cursor commit/reclaim retry also returns `503`.
+matching QoS 1 acknowledgements, all workers and required output forwarders are alive,
+bounded admission is available, and the quarantine journal plus every required output WAL
+are writable with room for a maximum-sized record. Reader failure or cursor commit/reclaim
+retry on a required output also returns `503`. Drain-only outputs do not gate intake.
 Shutdown disables readiness before draining workers.
 
 | Condition | `/healthz` | `/readyz` |
 |---|---|---|
-| Reconciled source, available admission/storage, live forwarder | 200 | 200 |
+| Reconciled source, available admission/storage, live required forwarders | 200 | 200 |
 | Influx retrying or permanently blocked, local capacity still available | 200 | 200 |
 | Reconnect, pending/rejected subscriptions or downgraded QoS grant | 200 | 503 |
-| Admission paused/full, either journal full/unwritable | 200 | 503 |
-| Dead worker/forwarder, reader failure, cursor commit/reclaim retry, shutdown | 200 while HTTP is serving | 503 |
+| Admission paused/full, quarantine or required output WAL full/unwritable | 200 | 503 |
+| Dead worker/required forwarder, reader failure, cursor commit/reclaim retry, shutdown | 200 while HTTP is serving | 503 |
 
 Readiness uses in-memory state, not network probes or filesystem scans. It reads the
 existing bounded worker queues (at most eight) through weak handles, without retaining
 their senders or interrupting MQTT polling. Journal accounting and task-exit flags
-update directly. Startup still requires exclusive locks on both journal directories.
+update directly. Startup still requires exclusive locks on the output root, its sink journals, and the
+separate quarantine journal.
 
 ### `GET /v1/operations`
 
 Returns `200` with a bounded operational JSON snapshot, independently of readiness.
 Boolean fields describe `ready`, `source_ready`, `workers_alive`, `accepting`,
 `admission_available`, `wal_writable`, `quarantine_writable`, `forwarder_alive`,
-`read_failed` and `commit_retrying`. `sink` is `healthy`, `retrying` or `blocked`.
+`read_failed` and `commit_retrying`. `sink` is the aggregate state `healthy`, `retrying`
+or `blocked`.
 Numeric fields expose `wal_bytes`, `wal_budget_bytes`, `quarantine_bytes`,
 `quarantine_budget_bytes`, `pending_acks`, `queue_available`, `queue_capacity` and
-`oldest_pending_output_age_seconds`.
+`oldest_pending_output_age_seconds`. `sinks` contains one bounded status object per
+configured output: its `id` and `backend`, whether it is `required`, its WAL usage and
+headroom, writer/forwarder health, sink state, and oldest pending output age. Drain-only
+outputs remain visible but do not gate durable-intake readiness.
 
 The endpoint contains no device IDs, topics, payloads, secrets or internal error text.
-Sink health is separate from durable intake readiness: a growing backlog can be
-accepted locally during database maintenance until bounded storage is exhausted.
+Sink health is separate from durable intake readiness: a growing per-output backlog can be
+accepted locally during database maintenance until that required output's bounded storage
+is exhausted.
 The cache and SSE envelopes below are unchanged and are not delivery receipts.
 
 ### `GET /v1/state`
@@ -134,7 +141,7 @@ Route-labeled histograms appear when first recorded.
 | `influx_write_duration_seconds` | none | Successful Influx write duration |
 | `influx_lines_written_total` | none | Lines accepted by Influx write calls |
 | `influx_write_success_total` / `influx_write_errors_total` | none | Influx write outcomes |
-| `wal_forwarder_retry_outage_active` | none | Whether the forwarder is retaining a failed batch |
+| `wal_forwarder_retry_outage_active` | none | Whether any output forwarder is retaining a failed batch |
 | `wal_forwarder_delivered_total` | none | Records in successful sink writes; replay can count duplicate writes |
 | `wal_forwarder_committed_total` | none | Delivered records whose cursor commit/reclaim completed successfully |
 | `ingest_ready` / `ingest_source_ready` / `ingest_workers_alive` | none | Durable readiness, reconciled source readiness and worker liveness (0/1) |
@@ -146,6 +153,7 @@ Route-labeled histograms appear when first recorded.
 | `ingest_sink_state` | `state` | One-hot `healthy`, `retrying`, `blocked`; inspect alongside forwarder liveness |
 | `wal_oldest_pending_output_age_seconds` | none | Age since append of the oldest observed pending output; includes sink and cursor retries |
 | `wal_accounted_bytes` / `wal_capacity_bytes` | none | Current accounted WAL bytes and configured limit |
+| `ingest_output_*` | `sink`, `backend` (and `state` for `ingest_output_state`) | Per-output required status, WAL usage/capacity/headroom, writability, forwarder health, retry state, and backlog age |
 | `quarantine_accounted_bytes` / `quarantine_capacity_bytes` | none | Accounted quarantine bytes and configured limit |
 | `wal_capacity_full_total` | none | Events that encountered WAL capacity pressure |
 

@@ -1,8 +1,9 @@
 # Configuration Reference
 
 Runtime settings are supplied through environment variables. Empty strings are treated as unset.
-The required `INGEST_ROUTES_FILE` points to the versioned route bundle; route and schema paths
-inside the bundle are resolved relative to the bundle file.
+`INGEST_ROUTES_FILE` points to the required v3 route manifest and `INGEST_SINKS_FILE` points
+to the required named-output configuration. Route-family and schema paths are resolved relative
+to the route manifest.
 
 ## Input source
 
@@ -16,9 +17,9 @@ The service ingests messages through a swappable `Source` abstraction (see `docs
 
 | Variable | Required | Default | Description |
 |---|---:|---|---|
-| `INGEST_ROUTES_FILE` | Yes | None | Path to a v1 inline JSON bundle or v2 manifest listing route-family files. Subscriptions, schemas, mapping, calculations, output validation, measurements, and cache opt-in are loaded from the selected bundle. |
+| `INGEST_ROUTES_FILE` | Yes | None | Path to a v3 manifest listing route-family files. Each binding selects named outputs and explicit targets; schemas, mappings, calculations, measurements, and cache policy are loaded from the bundle. |
 
-The shipped v2 manifest is [`config/routes.json`](../config/routes.json), with family files in
+The shipped v3 manifest is [`config/routes.json`](../config/routes.json), with family files in
 [`config/routes/`](../config/routes/). It is compiled once at startup;
 an empty route list or invalid route/schema fails startup. Schema-resource paths are relative to the
 bundle's directory, including paths in nested family files. Keep the manifest, listed family files
@@ -30,9 +31,9 @@ Every subscribed topic, including firmware sensor and status traffic, must be re
 route in this bundle. The firmware sensor filter is `smarthome/+/bme680`; the status filter is
 `smarthome/+/status`. Their measurements, schemas, mappings, calculations, and cache policy are in
 [`config/routes/`](../config/routes/). For complete synthetic routes and payloads, see the
-[v1 climate example](../config/examples/climate/README.md) and
-[v2 family example](../config/examples/families/README.md). Existing v1 bundles remain supported;
-see [file structure and manual migration](messages-and-routing.md#bundle-files).
+[climate example](../config/examples/climate/README.md) and
+[family example](../config/examples/families/README.md). V1 inline bundles and v2 family
+manifests are no longer accepted; see [file structure and migration](messages-and-routing.md#bundle-files).
 
 The former `MQTT_TOPIC_SENSOR`, `MQTT_TOPIC_STATUS`, other non-DLQ `MQTT_TOPIC_*` variables, and
 `ENFORCE_TOPIC_DEVICE_MATCH` are rejected at startup with a migration hint to use the route bundle.
@@ -66,6 +67,43 @@ This is static validation only. It does not prove that credentials work, the bro
 persistence/expiry/queue settings are correct, journal storage is writable, or target hardware
 has sufficient capacity. Runtime storage preflight and operational evidence are still required.
 This boundary follows the [side-effect-free preflight contract in issue #41](https://github.com/hengsti/ingestion-service/issues/41).
+
+### Named output configuration
+
+The runtime requires a version 3 route manifest and a version 1 sinks file. Both are loaded
+and compiled together at startup and by `--check-config`.
+
+The sinks file selected by `INGEST_SINKS_FILE` declares one to four instances, including
+instances retained to drain existing output. Each entry supplies `id`, `type` (currently
+`influx`), its HTTP(S) `url`, `org`, `token_env`, and `wal_max_bytes`. Give each instance
+a unique lowercase ID matching `[a-z][a-z0-9_-]{0,63}`. The per-sink byte budget must
+cover the configured segment size and journal headroom. Keep credentials out of JSON and
+URLs. `token_env` names a variable that the candidate process must receive with a nonempty
+token.
+
+Example:
+
+```json
+{
+  "version": 1,
+  "sinks": [
+    {
+      "id": "history",
+      "type": "influx",
+      "url": "http://localhost:8086",
+      "org": "smarthome",
+      "token_env": "INGEST_HISTORY_TOKEN",
+      "wal_max_bytes": 268435456
+    }
+  ]
+}
+```
+
+For a host preflight, export each referenced token variable into the candidate's process
+environment. For Compose, provide those variables using the required
+`INGEST_SINK_ENV_FILE` or explicit service environment entries. The project `.env` supplies
+Compose interpolation values; secret values must also be explicitly injected into the
+container, including for a one-off `docker compose run`.
 
 ## MQTT
 
@@ -114,43 +152,33 @@ the broker may discard messages and replay is no longer guaranteed. A persistent
 bounded storage, not a lossless-delivery guarantee. See the
 [broker deployment prerequisites](../config/examples/deployment/README.md).
 
-## InfluxDB
+## InfluxDB named outputs
 
-The variables below are **only required when `OUTPUT_SINK=influx`** (see [Output sink](#output-sink)).
-
-| Variable | Required | Default | Description |
-|---|---:|---|---|
-| `INFLUX_URL` | Only if `OUTPUT_SINK=influx` | None | Base URL. Must start with `http://` or `https://` |
-| `INFLUX_ORG` | Only if `OUTPUT_SINK=influx` | None | InfluxDB organization |
-| `INFLUX_BUCKET` | Only if `OUTPUT_SINK=influx` | None | Fallback bucket for routes omitting `sink_target` |
-| `INFLUX_TOKEN` | Only if `OUTPUT_SINK=influx` | None | InfluxDB v2 write token. Stored as `SecretString` and redacted from `Debug` output |
+InfluxDB connection settings are stored per output in `INGEST_SINKS_FILE`, not in global
+`INFLUX_*` environment variables. The `token_env` field names the environment variable
+that supplies the write token; the token is loaded as a `SecretString` and is never stored
+in the JSON file.
 
 The write endpoint is built as:
 
 ```text
-<INFLUX_URL>/api/v2/write?org=<urlencoded org>&bucket=<urlencoded bucket>&precision=ms
+<sink.url>/api/v2/write?org=<urlencoded org>&bucket=<urlencoded bucket>&precision=ms
 ```
 
-Each route may set `"sink_target": "example-metrics"` to select a different literal
-bucket name. Omitted targets inherit `INFLUX_BUCKET`; both are resolved at startup
-and saved with every output WAL record. Bucket names must contain 1..255 UTF-8 bytes,
+Each route-family binding uses an explicit output such as
+`{"sink":"history","target":"example-metrics"}` to select a configured sink and literal
+bucket name. Targets are required; there is no fallback bucket or environment expansion.
+Bucket names must contain 1..255 UTF-8 bytes,
 without control characters or surrounding whitespace. Invalid names fail startup and
 `--check-config` with value-free diagnostics. Names are literal buckets, with no aliases
 or environment expansion. Preflight is offline: it does not check bucket existence or
-token permissions. Missing buckets and denied writes retain pending output for retry.
+token permissions. Missing buckets and denied writes retain that sink's pending output
+for retry.
 
-All targets share `INFLUX_URL`, `INFLUX_ORG`, and `INFLUX_TOKEN`. Keep credentials out
-of route JSON, provision the buckets separately, and grant the token write access to
-each. See the [synthetic example](../config/examples/sink-targets/README.md) and the
-[WAL upgrade/rollback procedure](wal-and-reliability.md#sink-target-migration).
-
-## Output sink
-
-| Variable | Required | Default | Description |
-|---|---:|---|---|
-| `OUTPUT_SINK` | Yes | None | Selects the output destination. Only `influx` is implemented today (case-insensitive) |
-
-The service persists messages through a swappable `Sink`/`Encoder` pair (see `docs/architecture.md`). `OUTPUT_SINK` selects which implementation `build_output()` constructs at startup. Adding a new sink (e.g. Kafka) means adding a new `OutputSinkKind` variant and a matching `Sink`/`Encoder` pair — no changes to `main.rs`'s wiring are required beyond that.
+Different named outputs may use independent endpoints, organizations, tokens, targets,
+WALs, and byte budgets. Keep credentials out of route and sink JSON; provision each bucket
+and grant the corresponding token write access. See the [synthetic output example](../config/examples/sink-targets/README.md)
+and the [single-output migration procedure](wal-and-reliability.md#single-output-to-named-output-migration).
 
 ## Batching
 
@@ -165,8 +193,7 @@ Use a larger `BATCH_SIZE` for higher throughput and fewer HTTP writes. Use a sma
 
 | Variable | Required | Default | Description |
 |---|---:|---|---|
-| `WAL_DIR` | Yes | None | Directory for WAL segments, `commit.cursor`, and the MQTT subscription manifest |
-| `WAL_MAX_BYTES` | Yes | None | Maximum accounted WAL bytes, including pending appends and metadata reserves |
+| `WAL_DIR` | Yes | None | Root for named output journal directories, output inventory, and the MQTT subscription manifest |
 | `WAL_SEGMENT_BYTES` | No | `67108864` | Segment rotation threshold in bytes |
 | `WAL_QUEUE_CAPACITY` | No | `16384` | Capacity of the bounded channel into the WAL writer; must be greater than zero |
 | `QUARANTINE_DIR` | Yes | None | Separate, exclusively owned journal for rejected input |
@@ -240,14 +267,13 @@ are ignored by the cache but continue through the pipeline.
 | Variable | Required | Used for |
 |---|---:|---|
 | `INGEST_IMAGE` | Yes | Immutable image reference; deployment uses a registry digest |
-| `INGEST_CONFIG_DIR` | No | Existing Server-owned route/schema directory mounted read-only at `/app/config`; defaults to `./config` |
-| `INFLUX_TOKEN` | Yes | Passed to the container. Never commit it |
+| `INGEST_CONFIG_DIR` | No | Existing Server-owned route/schema/sinks directory mounted read-only at `/app/config`; defaults to `./config` |
+| `INGEST_SINK_ENV_FILE` | Yes | Host file containing the token environment variables referenced by the sinks file |
+| `INGEST_OUTPUT_VOLUME` | Yes | Named volume mounted at `WAL_DIR` |
 | `MQTT_HOST` | Yes | Broker hostname |
 | `MQTT_PORT` | Yes | Broker port |
 | `MQTT_USERNAME` / `MQTT_PASSWORD` | No | Passed to the container only when set |
-| `INFLUX_URL` | Yes | InfluxDB URL |
-| `INFLUX_ORG` / `INFLUX_BUCKET` | Yes | |
-| `WAL_MAX_BYTES` / `QUARANTINE_MAX_BYTES` | Yes | Independent journal byte limits |
+| `QUARANTINE_MAX_BYTES` | Yes | Quarantine journal byte limit; each output has its own `wal_max_bytes` in the sinks file |
 | `RUST_LOG` | Yes | Log filter, e.g. `info` |
 
 `WAL_DIR` is `/data/wal` and `QUARANTINE_DIR` is `/data/quarantine`; each has a matching named
@@ -255,7 +281,8 @@ volume. Keep paths and mounts aligned. `WAL_SEGMENT_BYTES` and `WAL_QUEUE_CAPACI
 so the code defaults apply. The image `HEALTHCHECK` is used as-is.
 
 Compose mounts the complete `INGEST_CONFIG_DIR` read-only at `/app/config` and sets
-`INGEST_ROUTES_FILE=/app/config/routes.json`. For deployment, keep the full bundle under
+`INGEST_ROUTES_FILE=/app/config/routes.json` and
+`INGEST_SINKS_FILE=/app/config/sinks.json`. For deployment, keep the full bundle under
 `/opt/smarthome-stack/smarthome-ingest/config` as described in
 [Releasing and Deploying](releasing.md); all referenced schema files must be present in that
 bundle. CD honors this selection, preflights the actual directory against the candidate image
@@ -286,6 +313,9 @@ RUST_LOG=smarthome_ingest=debug cargo run --release
 
 ## Minimal Local Configuration
 
+Use a sinks file whose endpoint is reachable from the local process; the shipped file is
+configured for the Compose network.
+
 ```bash
 INPUT_SOURCE=mqtt
 MQTT_HOST=localhost
@@ -293,15 +323,11 @@ MQTT_PORT=1883
 MQTT_CLIENT_ID=smarthome-ingest
 MQTT_TOPIC_DLQ=smarthome/_dlq/ingest
 INGEST_ROUTES_FILE=./config/routes.json
-OUTPUT_SINK=influx
-INFLUX_URL=http://localhost:8086
-INFLUX_ORG=smarthome
-INFLUX_BUCKET=sensors
-INFLUX_TOKEN=change-me
+INGEST_SINKS_FILE=./data/sinks.local.json
+INGEST_HISTORY_TOKEN=change-me
 BATCH_SIZE=500
 FLUSH_INTERVAL_MS=1000
 WAL_DIR=./data/wal
-WAL_MAX_BYTES=268435456
 QUARANTINE_DIR=./data/quarantine
 QUARANTINE_MAX_BYTES=268435456
 METRICS_BIND=0.0.0.0:9090

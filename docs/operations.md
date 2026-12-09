@@ -12,13 +12,15 @@ INGEST_CONFIG_DIR=./config
 RUST_LOG=info
 MQTT_HOST=<broker-host>
 MQTT_PORT=1883
-INFLUX_URL=http://<influx-host>:8086
-INFLUX_ORG=<org>
-INFLUX_BUCKET=<bucket>
-INFLUX_TOKEN=<write-token>
-WAL_MAX_BYTES=268435456
+INGEST_SINK_ENV_FILE=./sink-secrets.env
+INGEST_OUTPUT_VOLUME=smarthome-ingest-output
 QUARANTINE_MAX_BYTES=268435456
 ```
+
+The read-only config directory must contain the v3 `routes.json`, `sinks.json`, route-family
+files, and schemas. Each sink entry supplies its own endpoint, organization, target selection,
+token environment-variable name, and `wal_max_bytes`. Put the token value in the protected
+`INGEST_SINK_ENV_FILE`; do not store credentials in JSON or the project `.env`.
 
 ```bash
 docker compose config --quiet
@@ -116,6 +118,7 @@ Run:
 
 ```bash
 docker run --rm \
+  --env-file ./.env \
   -p 8085:8085 \
   -p 9090:9090 \
   -e INPUT_SOURCE=mqtt \
@@ -124,15 +127,10 @@ docker run --rm \
   -e MQTT_CLIENT_ID=smarthome-ingest \
   -e MQTT_TOPIC_DLQ=smarthome/_dlq/ingest \
   -e INGEST_ROUTES_FILE=/app/config/routes.json \
-  -e OUTPUT_SINK=influx \
-  -e INFLUX_URL=http://host.docker.internal:8086 \
-  -e INFLUX_ORG=smarthome \
-  -e INFLUX_BUCKET=sensors \
-  -e INFLUX_TOKEN=change-me \
+  -e INGEST_SINKS_FILE=/app/config/sinks.json \
   -e BATCH_SIZE=500 \
   -e FLUSH_INTERVAL_MS=1000 \
   -e WAL_DIR=/data/wal \
-  -e WAL_MAX_BYTES=268435456 \
   -e QUARANTINE_DIR=/data/quarantine \
   -e QUARANTINE_MAX_BYTES=268435456 \
   -e METRICS_BIND=0.0.0.0:9090 \
@@ -141,8 +139,13 @@ docker run --rm \
   -e CACHE_BUFFER=1024 \
   -v smarthome-ingest-wal:/data/wal \
   -v smarthome-ingest-quarantine:/data/quarantine \
+  -v "$PWD/config:/app/config:ro" \
   smarthome-ingest
 ```
+
+The `.env` file must supply all runtime settings and each sink token environment variable.
+Adjust the endpoint in `config/sinks.json` for the container's network (for example,
+`host.docker.internal`); never put a token in that JSON file.
 
 The Dockerfile healthcheck probes:
 
@@ -199,9 +202,9 @@ Useful signals:
 | MQTT input is arriving | `mqtt_messages_received_total` |
 | Input workers are overloaded | `ingest_event_queue_full_total` |
 | Payloads are invalid | `ingest_incoming_invalid_json_total`, `ingest_validate_raw_failed_total`, configured output-schema validation failures |
-| WAL is saturated or failing | `wal_accounted_bytes`, `wal_capacity_bytes`, `wal_capacity_full_total`, `ingest_queue_full_total`, `ingest_queue_closed_total`, `ingest_durability_ack_failed_total`, `wal_writer_fatal_total` |
-| InfluxDB writes are failing | `influx_write_errors_total`, `wal_forwarder_retry_total`, `wal_forwarder_retry_outage_active` |
-| Forwarder is blocked by a permanent sink error | `wal_forwarder_retry_outage_active`; inspect the logged HTTP status and repair the destination or pending output |
+| An output WAL is saturated or failing | `ingest_output_wal_accounted_bytes`, `ingest_output_wal_capacity_bytes`, `ingest_output_wal_headroom`, plus `wal_capacity_full_total`, `ingest_queue_full_total`, `ingest_queue_closed_total`, `ingest_durability_ack_failed_total`, and `wal_writer_fatal_total`; filter by the `sink` label |
+| InfluxDB writes are failing | `influx_write_errors_total`, `wal_forwarder_retry_total`, `ingest_output_state`, and `ingest_output_oldest_pending_age_seconds`; filter per output |
+| An output is blocked by a permanent sink error | `ingest_output_state{state="blocked"}`; inspect the logged HTTP status and repair that destination |
 | Quarantine storage usage | `quarantine_accounted_bytes`, `quarantine_capacity_bytes` |
 
 The quarantine export command reports the unresolved record count without logging payloads.
@@ -211,9 +214,9 @@ The quarantine export command reports the unresolved record count without loggin
 | Symptom | Action |
 |---|---|
 | `ingest_event_queue_full_total` rises or admission pauses | Check `/v1/operations`, queue availability, worker liveness, and downstream storage pressure. Worker queues stay bounded; MQTT pauses polling and retains at most one unadmitted message. Let workers progress or reduce publisher rate; do not treat queue pressure as a drop counter or replace bounded queues with unbounded buffering. |
-| WAL or quarantine approaches its byte budget | Check the relevant accounted-byte/capacity metrics and underlying filesystem free space. For WAL pressure, restore the sink or disk capacity and let committed segments be reclaimed. For quarantine pressure, stop ingestion and use the explicit export/resolve procedure below; never delete journal files to make room. |
+| An output WAL or quarantine approaches its byte budget | Check the per-output accounted-byte/capacity metrics and underlying filesystem free space. For output pressure, restore that sink or disk capacity and let committed segments be reclaimed. For quarantine pressure, stop ingestion and use the explicit export/resolve procedure below; never delete journal files to make room. |
 | Journal is unwritable, lock acquisition fails, or preflight fails | Check the mounted directory, ownership/permissions, free space, and filesystem support for locking, sync, rename, and read operations. Keep WAL and quarantine in separate exclusively owned directories. Do not remove `.journal.lock` while a process may own the directory. |
-| Forwarder exits, `wal_forwarder_read_failed` is set, or cursor commit/reclaim stays blocked | `/readyz` remains `503`. Stop the service and preserve the WAL, cursor, and segment files. Diagnose the reported segment/offset and storage error; do not skip a record, advance the cursor manually, truncate a sealed segment, or use an unsupported repair tool. |
+| A required output forwarder exits, its `ingest_output_read_failed` is set, or cursor commit/reclaim stays blocked | `/readyz` remains `503`. Stop the service and preserve that output's WAL, cursor, and segment files. Diagnose the reported segment/offset and storage error; do not skip a record, advance the cursor manually, truncate a sealed segment, or use an unsupported repair tool. |
 | Influx authentication or destination error | Inspect the logged HTTP status and check the token, organization, bucket, URL, and write permissions. Retryable errors retain the batch; permanent 4xx errors also retain it and block later writes until corrected. |
 | Influx field-type conflict | Preserve the pending WAL batch and inspect the conflicting measurement, tags, timestamp, and field type. Make the destination accept the already-encoded line, or use a compatible destination for that retained payload. A route change affects future records only; it does not rewrite pending WAL bytes. Do not discard the batch or advance the cursor past it. |
 | Broker reconnect does not become ready or a pre-upgrade session is unknown | Keep the stable client ID and `WAL_DIR`. Verify the complete old filter set using broker diagnostics and historical configuration, then use the stopped-ingest migration above. MQTT 3.1.1 cannot enumerate filters for an unknown resumed session; reconnect is not a substitute. |
@@ -227,14 +230,14 @@ not honor sync, the service cannot promise no loss. Replays can create duplicate
 
 ## Handle Sink Outage (InfluxDB today)
 
-For any sink failure, the forwarder holds the current batch and does not advance the WAL cursor. `InfluxSink` classifies network errors, timeouts, HTTP 5xx, `408`, and `429` as retryable; other 4xx failures remain pending and block later writes until the cause is repaired. New events continue to accumulate in WAL segment files.
+For any sink failure, that sink's forwarder holds its current batch and does not advance its WAL cursor. Other outputs continue to drain independently. `InfluxSink` classifies network errors, timeouts, HTTP 5xx, `408`, and `429` as retryable; other 4xx failures remain pending and block later writes for that output until the cause is repaired. New events continue to accumulate within each output's WAL budget.
 
 Steps:
 
-1. Confirm `wal_forwarder_retry_outage_active` is `1`.
-2. Check InfluxDB availability, credentials, organization, bucket, and the pending line-protocol output.
-3. Watch `wal_accounted_bytes`, `wal_capacity_bytes`, and available disk space for both journal directories.
-4. After recovery, confirm `wal_forwarder_retry_outage_active` returns to `0`.
+1. Identify the affected `sink` using `ingest_output_state` and `ingest_output_oldest_pending_age_seconds`.
+2. Check that output's InfluxDB availability, token, organization, target bucket, and pending line-protocol data.
+3. Watch its `ingest_output_wal_accounted_bytes` and `ingest_output_wal_capacity_bytes`, plus available disk space.
+4. After recovery, confirm its state returns to `healthy` and its pending age falls.
 5. Confirm `wal_forwarder_committed_total` increases.
 
 Do not delete WAL files while the service is running. Deleting segments can make the cursor point outside available segments and cause startup failure.
@@ -339,13 +342,13 @@ Fill in the workload-specific values:
 |---|---|
 | Route mix and routes enabled | |
 | Encoded output bytes per second | |
-| Selected sink-outage duration | |
+| Per-sink outage durations | |
 | Framing and segment-allowance bytes | |
 | Metadata reserve and additional headroom | |
 | Estimated required WAL bytes | |
-| Configured `WAL_MAX_BYTES` | |
+| Configured per-sink `wal_max_bytes` budgets | |
 | Configured `QUARANTINE_MAX_BYTES` and expected rejection volume | |
-| Free local disk after both journal budgets and other service data | |
+| Free local disk after all output budgets, quarantine budget, and other service data | |
 | Peak broker publications per second and estimated backlog bytes | |
 | Broker per-client queue/storage limits and session expiry | |
 
@@ -363,23 +366,19 @@ target throughput, latency, RSS, disk-rate, backlog-drain, or sustainable-rate v
 are reported. Do not treat x86_64 development or container-test results as ARM64
 performance evidence.
 
-To unblock the comparison, run the same fixed mixed firmware/Zigbee workload on actual
-target ARM64 hardware through both the pre-cutover baseline and unified route path. Keep
-publication rate, route mix/count, payload sizes, outage duration, and sync policy
-identical. Record hardware and OS/kernel, Rust/image revision, exact route/config
-revision, queue capacities and WAL/quarantine budgets, p50/p95 sync-to-ACK latency, RSS,
-disk write rate, and backlog drain rate after the selected outage. A sustainable rate
-requires the backlog to drain without unbounded RSS or queue growth. This project has no
-additional latency SLA. The baseline-versus-unified comparison remains unmeasured until
-that evidence is collected.
+ARM64 benchmarking and target-server verification belong to
+[#67](https://github.com/hengsti/ingestion-service/issues/67). That issue owns the
+reproducible workload, candidate/baseline revisions, production-host measurement, and
+later deployed-functionality verification. This service guide intentionally contains no
+unexecuted performance claims or benchmark procedure.
 
 ## Restart Safely
 
 Use a normal stop signal. After stopping the source, the service releases persistence pressure
-waits and gives queued workers and the forwarder a shared five-second drain deadline. Workers
-can still persist while capacity is available. After workers finish or are aborted at the
-deadline, dropping WAL senders lets the writer flush and sync and the forwarder attempt its
-final partial batch within the remaining time.
+waits and gives queued workers and all output forwarders a shared five-second drain deadline.
+Workers can still persist while capacity is available. After workers finish or are aborted at
+the deadline, dropping WAL senders lets each writer flush and sync and its forwarder attempt
+the final partial batch within the remaining time.
 
 Unfinished QoS 1 input stays unacknowledged for broker redelivery, subject to the persistent
 session and broker limits. The deadline bounds async draining, not filesystem sync latency.

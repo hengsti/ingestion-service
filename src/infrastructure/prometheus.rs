@@ -1,8 +1,4 @@
-use std::{
-    net::SocketAddr,
-    sync::{atomic::Ordering, Arc},
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{extract::State, http::header, response::IntoResponse, routing::get, Router};
@@ -11,7 +7,7 @@ use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use tokio::task::JoinHandle;
 use tracing::{error, info};
 
-use crate::infrastructure::{operations::Operations, router::RouteSet, wal::capacity::Capacity};
+use crate::infrastructure::{operations::Operations, router::RouteSet};
 use crate::pipeline::runner::{STAGE_LABELS, STAGE_OUTCOMES};
 
 #[derive(Clone)]
@@ -38,6 +34,17 @@ impl MetricsServer {
             .install_recorder()
             .context("failed to build Prometheus recorder")?;
         register_metrics(routes);
+        for output in &operations.outputs {
+            for name in [
+                "ingest_output_delivered_total",
+                "ingest_output_committed_total",
+                "ingest_output_retry_total",
+                "ingest_output_commit_retry_total",
+            ] {
+                counter!(name, "sink" => output.id.clone(), "backend" => output.backend)
+                    .absolute(0);
+            }
+        }
 
         let upkeep_handle = handle.clone();
         let upkeep_task = tokio::spawn(async move {
@@ -156,47 +163,80 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
 }
 
 fn record_operational_state(state: &Operations) {
-    record_journal_capacity(&state.wal, &state.quarantine);
-    gauge!("ingest_ready").set(f64::from(state.ready()));
-    gauge!("ingest_source_ready").set(f64::from(state.source_ready.load(Ordering::Relaxed)));
-    gauge!("ingest_workers_alive").set(f64::from(state.workers_alive.load(Ordering::Relaxed)));
-    gauge!("ingest_admission_pressure").set(f64::from(!state.admission_available()));
-    let (available, capacity) = state.queue_snapshot();
-    gauge!("ingest_queue_available").set(available as f64);
-    gauge!("ingest_queue_capacity").set(capacity as f64);
-    gauge!("mqtt_pending_acks").set(state.pending_acks.load(Ordering::Relaxed) as f64);
-    gauge!("wal_writable").set(f64::from(state.wal.is_writable()));
-    gauge!("quarantine_writable").set(f64::from(state.quarantine.is_writable()));
-    gauge!("wal_forwarder_alive").set(f64::from(state.forwarder.alive.load(Ordering::Relaxed)));
-    gauge!("wal_forwarder_read_failed").set(f64::from(
-        state.forwarder.read_failed.load(Ordering::Relaxed),
-    ));
-    gauge!("wal_forwarder_commit_retrying").set(f64::from(
-        state.forwarder.commit_retrying.load(Ordering::Relaxed),
-    ));
-    gauge!("wal_oldest_pending_output_age_seconds").set(
-        state
-            .forwarder
-            .oldest_pending_age_seconds(chrono::Utc::now().timestamp_millis()),
-    );
-    let current = state.forwarder.sink().label();
+    let snapshot = state.snapshot();
+    gauge!("ingest_ready").set(f64::from(snapshot.ready));
+    gauge!("ingest_source_ready").set(f64::from(snapshot.source_ready));
+    gauge!("ingest_workers_alive").set(f64::from(snapshot.workers_alive));
+    gauge!("ingest_admission_pressure").set(f64::from(!snapshot.admission_available));
+    gauge!("ingest_queue_available").set(snapshot.queue_available as f64);
+    gauge!("ingest_queue_capacity").set(snapshot.queue_capacity as f64);
+    gauge!("mqtt_pending_acks").set(snapshot.pending_acks as f64);
+    gauge!("wal_writable").set(f64::from(snapshot.wal_writable));
+    gauge!("quarantine_writable").set(f64::from(snapshot.quarantine_writable));
+    gauge!("wal_forwarder_alive").set(f64::from(snapshot.forwarder_alive));
+    gauge!("wal_forwarder_read_failed").set(f64::from(snapshot.read_failed));
+    gauge!("wal_forwarder_commit_retrying").set(f64::from(snapshot.commit_retrying));
+    gauge!("wal_oldest_pending_output_age_seconds").set(snapshot.oldest_pending_output_age_seconds);
+    gauge!("wal_accounted_bytes").set(snapshot.wal_bytes as f64);
+    gauge!("wal_capacity_bytes").set(snapshot.wal_budget_bytes as f64);
+    gauge!("quarantine_accounted_bytes").set(snapshot.quarantine_bytes as f64);
+    gauge!("quarantine_capacity_bytes").set(snapshot.quarantine_budget_bytes as f64);
+    gauge!("wal_forwarder_retry_outage_active").set(f64::from(snapshot.sink != "healthy"));
     for sink in ["healthy", "retrying", "blocked"] {
-        gauge!("ingest_sink_state", "state" => sink).set(f64::from(sink == current));
+        gauge!("ingest_sink_state", "state" => sink).set(f64::from(sink == snapshot.sink));
     }
-}
-
-fn record_journal_capacity(wal: &Capacity, quarantine: &Capacity) {
-    let (wal_used, wal_max) = wal.snapshot();
-    let (quarantine_used, quarantine_max) = quarantine.snapshot();
-    gauge!("wal_accounted_bytes").set(wal_used as f64);
-    gauge!("wal_capacity_bytes").set(wal_max as f64);
-    gauge!("quarantine_accounted_bytes").set(quarantine_used as f64);
-    gauge!("quarantine_capacity_bytes").set(quarantine_max as f64);
+    for output in snapshot.sinks {
+        for (name, value) in [
+            ("ingest_output_required", f64::from(output.required)),
+            ("ingest_output_wal_accounted_bytes", output.wal_bytes as f64),
+            (
+                "ingest_output_wal_capacity_bytes",
+                output.wal_budget_bytes as f64,
+            ),
+            (
+                "ingest_output_wal_headroom",
+                f64::from(output.has_wal_headroom),
+            ),
+            ("ingest_output_wal_writable", f64::from(output.wal_writable)),
+            (
+                "ingest_output_forwarder_alive",
+                f64::from(output.forwarder_alive),
+            ),
+            ("ingest_output_read_failed", f64::from(output.read_failed)),
+            (
+                "ingest_output_commit_retrying",
+                f64::from(output.commit_retrying),
+            ),
+            (
+                "ingest_output_oldest_pending_age_seconds",
+                output.oldest_pending_output_age_seconds,
+            ),
+        ] {
+            gauge!(name, "sink" => output.id.clone(), "backend" => output.backend).set(value);
+        }
+        for state in ["healthy", "retrying", "blocked"] {
+            gauge!("ingest_output_state", "sink" => output.id.clone(), "backend" => output.backend, "state" => state)
+                .set(f64::from(state == output.sink.label()));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::{
+        operations::{ForwarderState, OutputOperation, SinkState},
+        wal::capacity::Capacity,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn test_routes() -> Result<RouteSet> {
+        RouteSet::compile(
+            crate::config::routes::load("config/routes.json")?,
+            "smarthome/_dlq/ingest",
+            &[crate::config::sinks::test_sink()],
+        )
+    }
 
     #[test]
     fn test_wal_capacity_metrics_export_live_journal_snapshots() -> Result<()> {
@@ -204,10 +244,24 @@ mod tests {
         let quarantine_dir = tempfile::tempdir()?;
         let wal = Capacity::recover(wal_dir.path(), 1024 * 1024)?;
         let quarantine = Capacity::recover(quarantine_dir.path(), 2 * 1024 * 1024)?;
+        let forwarder = Arc::new(ForwarderState::default());
+        forwarder.alive.store(true, Ordering::Relaxed);
+        let operations = Operations::new(
+            Arc::new(AtomicBool::new(true)),
+            vec![OutputOperation::new(
+                Arc::from("history"),
+                "influx",
+                true,
+                forwarder,
+                wal.clone(),
+            )],
+            quarantine.clone(),
+        );
+        operations.update_admission(1, 1, 0);
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
 
-        metrics::with_local_recorder(&recorder, || record_journal_capacity(&wal, &quarantine));
+        metrics::with_local_recorder(&recorder, || record_operational_state(&operations));
         let body = handle.render();
         assert!(body.contains(&format!("wal_accounted_bytes {}\n", wal.snapshot().0)));
         assert!(body.contains("wal_capacity_bytes 1048576\n"));
@@ -221,7 +275,6 @@ mod tests {
 
     #[test]
     fn test_operational_metrics_recover_without_unbounded_labels() -> Result<()> {
-        use crate::infrastructure::operations::{ForwarderState, SinkState};
         use std::sync::atomic::AtomicBool;
 
         let directory = tempfile::tempdir()?;
@@ -230,9 +283,14 @@ mod tests {
         forwarder.alive.store(true, Ordering::Relaxed);
         let operations = Operations::new(
             Arc::new(AtomicBool::new(true)),
-            forwarder.clone(),
+            vec![OutputOperation::new(
+                Arc::from("history"),
+                "influx",
+                true,
+                forwarder.clone(),
+                capacity.clone(),
+            )],
             capacity.clone(),
-            capacity,
         );
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
@@ -262,11 +320,7 @@ mod tests {
 
     #[test]
     fn register_metrics_exports_full_inventory_with_zero_values() -> Result<()> {
-        let routes = RouteSet::compile(
-            crate::config::routes::load("config/routes.json")?,
-            "smarthome/_dlq/ingest",
-            "test_bucket",
-        )?;
+        let routes = test_routes()?;
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
 
@@ -288,11 +342,7 @@ mod tests {
 
     #[test]
     fn test_operational_metrics_register_bounded_sink_and_stage_states() -> Result<()> {
-        let routes = RouteSet::compile(
-            crate::config::routes::load("config/routes.json")?,
-            "smarthome/_dlq/ingest",
-            "test_bucket",
-        )?;
+        let routes = test_routes()?;
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         metrics::with_local_recorder(&recorder, || register_metrics(&routes));
@@ -311,11 +361,7 @@ mod tests {
 
     #[test]
     fn register_metrics_exports_terminal_outcome_counters_at_zero() -> Result<()> {
-        let routes = RouteSet::compile(
-            crate::config::routes::load("config/routes.json")?,
-            "smarthome/_dlq/ingest",
-            "test_bucket",
-        )?;
+        let routes = test_routes()?;
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
 
@@ -337,7 +383,11 @@ mod tests {
     fn test_register_metrics_exports_configured_route_counters_at_zero() -> Result<()> {
         let bundle = crate::config::routes::load("config/routes.json")?;
         let route_ids: Vec<_> = bundle.routes.iter().map(|route| route.id.clone()).collect();
-        let routes = RouteSet::compile(bundle, "smarthome/_dlq/ingest", "test_bucket")?;
+        let routes = RouteSet::compile(
+            bundle,
+            "smarthome/_dlq/ingest",
+            &[crate::config::sinks::test_sink()],
+        )?;
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
 
@@ -376,7 +426,11 @@ mod tests {
             for (route, id) in bundle.routes.iter_mut().zip(ids) {
                 route.id = id.to_owned();
             }
-            let routes = RouteSet::compile(bundle, "smarthome/_dlq/ingest", "test_bucket")?;
+            let routes = RouteSet::compile(
+                bundle,
+                "smarthome/_dlq/ingest",
+                &[crate::config::sinks::test_sink()],
+            )?;
             let recorder = PrometheusBuilder::new().build_recorder();
             let handle = recorder.handle();
 

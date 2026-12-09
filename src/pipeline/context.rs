@@ -5,7 +5,8 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use crate::{
-    infrastructure::router::CompiledRoute, model::messages::telemetry::TelemetryRecord,
+    config::sinks::MAX_SINKS, infrastructure::router::CompiledRoute,
+    infrastructure::wal::types::WalEvent, model::messages::telemetry::TelemetryRecord,
     pipeline::outcome::DeferredReason,
 };
 
@@ -16,12 +17,13 @@ pub struct PipelineContext {
     raw_payload: Bytes,
     received_at_ms: i64,
     receive_sequence: u64,
-    retained: bool,
-    qos: u8,
+    retained: Option<bool>,
+    qos: Option<u8>,
     payload_utf8: Option<String>,
     payload_json: Option<Value>,
     route: Option<Arc<CompiledRoute>>,
     telemetry_record: Option<TelemetryRecord>,
+    prepared_outputs: Option<[Option<WalEvent>; MAX_SINKS]>,
     rejection_reason: Option<String>,
     deferred_reason: Option<DeferredReason>,
     output_stored: bool,
@@ -36,7 +38,7 @@ impl PipelineContext {
             topic,
             raw_payload,
             chrono::Utc::now().timestamp_millis(),
-            false,
+            None,
         )
     }
 
@@ -45,19 +47,20 @@ impl PipelineContext {
         topic: impl Into<String>,
         raw_payload: impl Into<Bytes>,
         received_at_ms: i64,
-        retained: bool,
+        retained: impl Into<Option<bool>>,
     ) -> Self {
         Self {
             topic: topic.into(),
             raw_payload: raw_payload.into(),
             received_at_ms,
             receive_sequence: 0,
-            retained,
-            qos: 0,
+            retained: retained.into(),
+            qos: None,
             payload_utf8: None,
             payload_json: None,
             route: None,
             telemetry_record: None,
+            prepared_outputs: None,
             rejection_reason: None,
             deferred_reason: None,
             output_stored: false,
@@ -89,18 +92,28 @@ impl PipelineContext {
     }
 
     /// Returns whether the broker marked the source message as retained.
-    pub fn retained(&self) -> bool {
+    pub fn retained(&self) -> Option<bool> {
         self.retained
     }
 
     /// Returns the transport QoS level captured at intake.
-    pub fn qos(&self) -> u8 {
+    pub fn qos(&self) -> Option<u8> {
         self.qos
     }
 
     /// Sets the transport QoS level captured at intake.
-    pub fn set_qos(&mut self, qos: u8) {
-        self.qos = qos;
+    pub fn set_qos(&mut self, qos: impl Into<Option<u8>>) {
+        self.qos = qos.into();
+    }
+
+    pub(crate) fn set_prepared_outputs(&mut self, outputs: [Option<WalEvent>; MAX_SINKS]) {
+        self.prepared_outputs = Some(outputs);
+    }
+
+    pub(crate) fn take_prepared_outputs(&mut self) -> Result<[Option<WalEvent>; MAX_SINKS]> {
+        self.prepared_outputs
+            .take()
+            .ok_or_else(|| anyhow!("prepared outputs missing in pipeline context"))
     }
 
     pub fn started_at(&self) -> Instant {

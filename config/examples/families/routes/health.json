@@ -2,7 +2,13 @@
   "routes": [
     {
       "id": "example-health",
-      "topic": "example/health/+"
+      "topic": "example/health/+",
+      "outputs": [
+        {
+          "sink": "history",
+          "target": "example-metrics"
+        }
+      ]
     }
   ],
   "mapping": {

@@ -15,13 +15,30 @@ use crate::infrastructure::{
     },
     wal::types::WalEvent,
 };
-use crate::model::messages::telemetry::TelemetryRecord;
+use crate::model::messages::telemetry::{validate_line_text, TelemetryRecord, TelemetryValue};
+
+const MAX_INFLUX_TIMESTAMP_MS: i64 = 9_223_372_036_854;
 
 /// Renders canonical messages as InfluxDB line protocol, pairing 1:1 with
 /// [`InfluxSink`] (both are constructed together for a given output sink).
 pub struct InfluxEncoder;
 
 impl Encoder for InfluxEncoder {
+    fn validate(&self, record: &TelemetryRecord) -> Result<()> {
+        if !(-MAX_INFLUX_TIMESTAMP_MS..=MAX_INFLUX_TIMESTAMP_MS).contains(&record.timestamp_ms) {
+            anyhow::bail!("timestamp_ms is outside the supported Influx timestamp range");
+        }
+        for value in record.tags.values() {
+            validate_line_text(value, "tag value")?;
+        }
+        for value in record.fields.values() {
+            if let TelemetryValue::String(value) = value {
+                validate_line_text(value, "string field")?;
+            }
+        }
+        Ok(())
+    }
+
     fn encoded_size_upper_bound(&self, record: &TelemetryRecord) -> usize {
         line_protocol_size_upper_bound(record)
     }
@@ -40,16 +57,14 @@ pub struct InfluxSink {
 
 impl InfluxSink {
     /// Builds an InfluxDB v2 client; each batch supplies its saved bucket target.
-    /// The legacy `bucket` argument validates the configured fallback only.
     ///
     /// The `token` is kept wrapped in [`SecretString`] and only exposed when
     /// building the `Authorization` header, so it is never logged or surfaced
     /// via `Debug`.
     ///
     /// # Errors
-    /// Returns an error for an invalid fallback bucket or HTTP client failure.
-    pub fn new(url: &str, org: &str, bucket: &str, token: SecretString) -> Result<Self> {
-        crate::config::routes::validate_sink_target(bucket)?;
+    /// Returns an error if the HTTP client cannot be constructed.
+    pub fn new(url: &str, org: &str, token: SecretString) -> Result<Self> {
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -71,7 +86,12 @@ impl InfluxSink {
 
 /// Joins WAL payloads into a newline-delimited Influx write body.
 fn build_body(batch: &[WalEvent]) -> String {
-    let mut body = String::new();
+    let bytes = batch
+        .iter()
+        .fold(batch.len().saturating_sub(1), |size, event| {
+            size.saturating_add(event.payload.len())
+        });
+    let mut body = String::with_capacity(bytes);
     for event in batch {
         if !body.is_empty() {
             body.push('\n');
@@ -109,7 +129,7 @@ impl Sink for InfluxSink {
             }
             let write_url = format!("{}&bucket={}", self.write_url, urlencoding::encode(target));
 
-            let body = build_body(batch);
+            let body = bytes::Bytes::from(build_body(batch));
             let lines = batch.len();
 
             let start = Instant::now();
@@ -136,7 +156,8 @@ impl Sink for InfluxSink {
                 match send_result {
                     // Network/timeout failures are always transient — retry.
                     Err(e) => {
-                        last_err = anyhow::anyhow!("Influx write request failed: {}", e);
+                        last_err =
+                            anyhow::anyhow!("Influx write request failed: {}", e.without_url());
                         continue;
                     }
                     Ok(resp) if !resp.status().is_success() => {
@@ -262,7 +283,7 @@ mod tests {
                 ("bool".to_owned(), TelemetryValue::Boolean(false)),
             ]),
             source_topic: "home/dev-1/weather".to_owned(),
-            retained: false,
+            retained: Some(false),
         };
         let mut line = String::new();
 
@@ -288,7 +309,7 @@ mod tests {
                 ("bool".to_owned(), TelemetryValue::Boolean(true)),
             ]),
             source_topic: "home/dev-1/weather".to_owned(),
-            retained: false,
+            retained: Some(false),
         };
         let mut line = String::new();
 
@@ -310,7 +331,7 @@ mod tests {
                 TelemetryValue::String(r#"σ\"line"#.to_owned()),
             )]),
             source_topic: "home/dev-1/weather".to_owned(),
-            retained: false,
+            retained: Some(false),
         };
         let mut line = "prefix|".to_owned();
 
@@ -332,7 +353,7 @@ mod tests {
             tags: BTreeMap::from([("tag, =\\".to_owned(), "value, =\\".to_owned())]),
             fields: BTreeMap::from([("field, =\\".to_owned(), TelemetryValue::Boolean(false))]),
             source_topic: "home/dev-1/weather".to_owned(),
-            retained: false,
+            retained: Some(false),
         };
 
         for timestamp in [i64::MIN, i64::MAX, -9_223_372_036_854, 0, 9_223_372_036_854] {

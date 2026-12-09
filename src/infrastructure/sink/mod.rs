@@ -5,9 +5,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
-use crate::config::{Config, OutputSinkKind};
+use crate::config::sinks::SinkBackend;
 use crate::infrastructure::sink::influx::InfluxSink;
 use crate::infrastructure::wal::types::WalEvent;
 use crate::model::messages::telemetry::TelemetryRecord;
@@ -62,6 +62,14 @@ pub trait Sink: Send + Sync {
 /// Implementations must not block or perform I/O — this runs on the pipeline's
 /// hot path, once per message, before the WAL append.
 pub trait Encoder: Send + Sync {
+    /// Checks the backend-specific constraints on the already validated canonical record.
+    ///
+    /// # Errors
+    /// Returns an error when this backend cannot represent the record.
+    fn validate(&self, _record: &TelemetryRecord) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns an allocation-free upper bound for the encoded payload size.
     ///
     /// The bound must cover every byte that `encode` appends for this record,
@@ -77,21 +85,11 @@ pub trait Encoder: Send + Sync {
 /// Builds the configured output sink and its matching encoder.
 ///
 /// # Errors
-/// Returns an error if `Config::output_sink` names an unsupported sink, or if
-/// the underlying client cannot be constructed.
-pub fn build_output(cfg: &Config) -> Result<(Arc<dyn Encoder>, Arc<dyn Sink>)> {
-    match cfg.output_sink {
-        OutputSinkKind::Influx => {
-            let influx_cfg = cfg
-                .influx
-                .as_ref()
-                .context("influx config missing for OutputSinkKind::Influx")?;
-            let sink: Arc<dyn Sink> = Arc::new(InfluxSink::new(
-                &influx_cfg.url,
-                &influx_cfg.org,
-                &influx_cfg.bucket,
-                influx_cfg.token.clone(),
-            )?);
+/// Returns an error if the underlying client cannot be constructed.
+pub fn build_output(backend: &SinkBackend) -> Result<(Arc<dyn Encoder>, Arc<dyn Sink>)> {
+    match backend {
+        SinkBackend::Influx { url, org, token } => {
+            let sink: Arc<dyn Sink> = Arc::new(InfluxSink::new(url.as_str(), org, token.clone())?);
             Ok((Arc::new(influx::InfluxEncoder), sink))
         }
     }

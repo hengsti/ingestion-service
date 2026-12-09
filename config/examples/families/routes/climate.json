@@ -3,12 +3,22 @@
     {
       "id": "example-climate-a",
       "topic": "example/climate-a/+",
-      "sink_target": "example-sensors"
+      "outputs": [
+        {
+          "sink": "history",
+          "target": "example-sensors"
+        }
+      ]
     },
     {
       "id": "example-climate-b",
       "topic": "example/climate-b/+",
-      "sink_target": "example-metrics"
+      "outputs": [
+        {
+          "sink": "history",
+          "target": "example-metrics"
+        }
+      ]
     }
   ],
   "mapping": {

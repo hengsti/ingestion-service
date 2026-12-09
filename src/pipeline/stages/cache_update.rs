@@ -79,7 +79,7 @@ mod tests {
         let routes = Arc::new(RouteSet::compile(
             routes::load("config/routes.json")?,
             "smarthome/_dlq/ingest",
-            "test_bucket",
+            &[crate::config::sinks::test_sink()],
         )?);
         let route = routes
             .select(topic)
@@ -99,7 +99,7 @@ mod tests {
                 ("temp_c".to_owned(), TelemetryValue::Float(22.5)),
             ]),
             source_topic: topic.to_owned(),
-            retained: false,
+            retained: Some(false),
         }
     }
 

@@ -1,11 +1,14 @@
 /// Versioned route-bundle DTOs and the pure configuration loader.
 pub mod routes;
+/// Named output configuration and side-effect-free preflight.
+pub mod sinks;
 
 use anyhow::{bail, Context, Result};
-use secrecy::SecretString;
 use std::env;
 use std::fmt;
 use std::path::PathBuf;
+
+use crate::infrastructure::router::RouteSet;
 
 /// Selects which input transport the service consumes from.
 ///
@@ -28,68 +31,31 @@ impl InputSourceKind {
     }
 }
 
-/// Selects which output sink the service persists ingested messages to.
-///
-/// Only `Influx` is implemented today. Adding a variant here (e.g. `Kafka`) will
-/// force a compile error at every `match` on this type until it's handled —
-/// this is intentional, acting as a guardrail for future sinks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputSinkKind {
-    Influx,
-}
-
-impl OutputSinkKind {
-    fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_lowercase().as_str() {
-            "influx" => Ok(Self::Influx),
-            other => {
-                bail!("unsupported OUTPUT_SINK '{other}': only 'influx' is currently implemented")
-            }
-        }
-    }
-}
-
-/// MQTT broker connection settings, populated only when `INPUT_SOURCE=mqtt`.
+/// MQTT connection and authentication settings shared by MQTT roles.
 #[derive(Clone)]
-pub struct MqttSourceConfig {
+pub struct MqttConnectionConfig {
     pub host: String,
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
-    pub client_id: String,
-    pub clean_session: bool,
 }
 
-impl fmt::Debug for MqttSourceConfig {
+impl fmt::Debug for MqttConnectionConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // username/password are intentionally omitted to avoid leaking secrets in logs.
-        f.debug_struct("MqttSourceConfig")
+        f.debug_struct("MqttConnectionConfig")
             .field("host", &self.host)
             .field("port", &self.port)
-            .field("client_id", &self.client_id)
-            .field("clean_session", &self.clean_session)
             .finish()
     }
 }
 
-/// InfluxDB connection settings, populated only when `OUTPUT_SINK=influx`.
-#[derive(Clone)]
-pub struct InfluxSinkConfig {
-    pub url: String,
-    pub org: String,
-    pub bucket: String,
-    pub token: SecretString,
-}
-
-impl fmt::Debug for InfluxSinkConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InfluxSinkConfig")
-            .field("url", &self.url)
-            .field("org", &self.org)
-            .field("bucket", &self.bucket)
-            .field("token", &"[REDACTED]")
-            .finish()
-    }
+/// MQTT intake settings, populated only when `INPUT_SOURCE=mqtt`.
+#[derive(Clone, Debug)]
+pub struct MqttSourceConfig {
+    pub connection: MqttConnectionConfig,
+    pub client_id: String,
+    pub clean_session: bool,
 }
 
 /// Runtime configuration loaded from environment variables.
@@ -100,15 +66,13 @@ pub struct Config {
     pub mqtt: Option<MqttSourceConfig>,
     /// Path to the configured route bundle.
     pub routes_file: PathBuf,
+    /// Path to the named output configuration.
+    pub sinks_file: PathBuf,
     /// Publish-only destination for invalid messages.
     pub dlq_topic: String,
-    pub output_sink: OutputSinkKind,
-    /// Present when `output_sink` is [`OutputSinkKind::Influx`].
-    pub influx: Option<InfluxSinkConfig>,
     pub batch_size: usize,
     pub flush_interval_ms: u64,
     pub wal_dir: PathBuf,
-    pub wal_max_bytes: u64,
     pub wal_segment_bytes: u64,
     pub wal_queue_capacity: usize,
     pub quarantine_dir: PathBuf,
@@ -126,13 +90,11 @@ impl fmt::Debug for Config {
             .field("input_source", &self.input_source)
             .field("mqtt", &self.mqtt)
             .field("routes_file", &self.routes_file)
+            .field("sinks_file", &self.sinks_file)
             .field("dlq_topic", &self.dlq_topic)
-            .field("output_sink", &self.output_sink)
-            .field("influx", &self.influx)
             .field("batch_size", &self.batch_size)
             .field("flush_interval_ms", &self.flush_interval_ms)
             .field("wal_dir", &self.wal_dir)
-            .field("wal_max_bytes", &self.wal_max_bytes)
             .field("wal_segment_bytes", &self.wal_segment_bytes)
             .field("wal_queue_capacity", &self.wal_queue_capacity)
             .field("quarantine_dir", &self.quarantine_dir)
@@ -153,7 +115,19 @@ impl Config {
         {
             bail!("{message}");
         }
-        let routes_file = required_routes_file(env_var("INGEST_ROUTES_FILE"))?;
+        for key in [
+            "OUTPUT_SINK",
+            "INFLUX_URL",
+            "INFLUX_ORG",
+            "INFLUX_BUCKET",
+            "WAL_MAX_BYTES",
+        ] {
+            if env::var_os(key).is_some() {
+                bail!("Removed setting {key}. Configure named outputs with INGEST_SINKS_FILE and explicit v3 route outputs.");
+            }
+        }
+        let routes_file = required_file(env_var("INGEST_ROUTES_FILE"), "INGEST_ROUTES_FILE")?;
+        let sinks_file = required_file(env_var("INGEST_SINKS_FILE"), "INGEST_SINKS_FILE")?;
 
         let input_source =
             InputSourceKind::parse(&env_var("INPUT_SOURCE").context("INPUT_SOURCE must be set")?)?;
@@ -178,10 +152,12 @@ impl Config {
                 let dlq_topic = required_dlq_topic(env_var("MQTT_TOPIC_DLQ"))?;
                 (
                     Some(MqttSourceConfig {
-                        host,
-                        port,
-                        username,
-                        password,
+                        connection: MqttConnectionConfig {
+                            host,
+                            port,
+                            username,
+                            password,
+                        },
                         client_id,
                         clean_session,
                     }),
@@ -190,40 +166,18 @@ impl Config {
             }
         };
 
-        let output_sink =
-            OutputSinkKind::parse(&env_var("OUTPUT_SINK").context("OUTPUT_SINK must be set")?)?;
-
-        let influx = match output_sink {
-            OutputSinkKind::Influx => {
-                let url = env_var("INFLUX_URL")
-                    .context("INFLUX_URL is required when OUTPUT_SINK=influx")?;
-                let org = env_var("INFLUX_ORG")
-                    .context("INFLUX_ORG is required when OUTPUT_SINK=influx")?;
-                let bucket = env_var("INFLUX_BUCKET")
-                    .context("INFLUX_BUCKET is required when OUTPUT_SINK=influx")?;
-                routes::validate_sink_target(&bucket).context("INFLUX_BUCKET is invalid")?;
-                let token = env_var("INFLUX_TOKEN")
-                    .context("INFLUX_TOKEN is required when OUTPUT_SINK=influx")?;
-
-                Some(InfluxSinkConfig {
-                    url,
-                    org,
-                    bucket,
-                    token: SecretString::new(token),
-                })
-            }
-        };
-
         let batch_size = env_var("BATCH_SIZE")
             .context("BATCH_SIZE must be set")?
             .parse::<usize>()
             .context("BATCH_SIZE must be a valid usize")?;
+        if batch_size == 0 {
+            bail!("BATCH_SIZE must be greater than zero");
+        }
 
         let flush_interval_ms =
             required_positive_u64(env_var("FLUSH_INTERVAL_MS"), "FLUSH_INTERVAL_MS")?;
 
         let wal_dir = PathBuf::from(env_var("WAL_DIR").context("WAL_DIR must be set")?);
-        let wal_max_bytes = required_positive_u64(env_var("WAL_MAX_BYTES"), "WAL_MAX_BYTES")?;
         let quarantine_dir =
             PathBuf::from(env_var("QUARANTINE_DIR").context("QUARANTINE_DIR must be set")?);
         let quarantine_max_bytes =
@@ -235,11 +189,6 @@ impl Config {
                 .context("WAL_SEGMENT_BYTES must be a valid u64")?,
             None => 64 * 1024 * 1024,
         };
-        crate::infrastructure::wal::capacity::validate_limit(
-            "WAL_MAX_BYTES",
-            wal_max_bytes,
-            wal_segment_bytes,
-        )?;
         crate::infrastructure::wal::capacity::validate_limit(
             "QUARANTINE_MAX_BYTES",
             quarantine_max_bytes,
@@ -283,13 +232,11 @@ impl Config {
             input_source,
             mqtt,
             routes_file,
+            sinks_file,
             dlq_topic,
-            output_sink,
-            influx,
             batch_size,
             flush_interval_ms,
             wal_dir,
-            wal_max_bytes,
             wal_segment_bytes,
             wal_queue_capacity,
             quarantine_dir,
@@ -300,6 +247,29 @@ impl Config {
             cache_bind,
             cache_buffer,
         })
+    }
+
+    /// Compiles named output settings and routes using credentials from this process.
+    ///
+    /// # Errors
+    /// Returns an error for invalid configuration or an obsolete global token setting.
+    pub fn compile_outputs(&self) -> Result<(Vec<sinks::NamedSink>, RouteSet)> {
+        let mut uses_previous_token_name = false;
+        let compiled = sinks::preflight(
+            &self.sinks_file,
+            &self.routes_file,
+            self.wal_segment_bytes,
+            &self.dlq_topic,
+            |name| {
+                uses_previous_token_name |= name == "INFLUX_TOKEN"
+                    || (cfg!(windows) && name.eq_ignore_ascii_case("INFLUX_TOKEN"));
+                env::var(name).ok()
+            },
+        )?;
+        if !uses_previous_token_name && env::var_os("INFLUX_TOKEN").is_some() {
+            bail!("Removed global setting INFLUX_TOKEN. Reference a token environment variable in INGEST_SINKS_FILE.");
+        }
+        Ok(compiled)
     }
 }
 
@@ -314,11 +284,11 @@ fn required_positive_u64(value: Option<String>, name: &str) -> Result<u64> {
     Ok(value)
 }
 
-fn required_routes_file(value: Option<String>) -> Result<PathBuf> {
-    let value = value.context("INGEST_ROUTES_FILE must be set")?;
+fn required_file(value: Option<String>, name: &str) -> Result<PathBuf> {
+    let value = value.with_context(|| format!("{name} must be set"))?;
     let value = value.trim();
     if value.is_empty() {
-        bail!("INGEST_ROUTES_FILE must not be empty");
+        bail!("{name} must not be empty");
     }
     Ok(PathBuf::from(value))
 }
@@ -432,33 +402,6 @@ mod tests {
     }
 
     #[test]
-    fn output_source_kind_parse_accepts_influx_case_insensitive() {
-        assert_eq!(
-            OutputSinkKind::parse("influx").unwrap(),
-            OutputSinkKind::Influx
-        );
-        assert_eq!(
-            OutputSinkKind::parse("INFLUX").unwrap(),
-            OutputSinkKind::Influx
-        );
-        assert_eq!(
-            OutputSinkKind::parse(" Influx ").unwrap(),
-            OutputSinkKind::Influx
-        );
-    }
-
-    #[test]
-    fn output_source_kind_parse_rejects_unknown_value() {
-        let err = OutputSinkKind::parse("kafka").unwrap_err();
-        assert!(err.to_string().contains("unsupported OUTPUT_SINK 'kafka'"));
-    }
-
-    #[test]
-    fn output_source_kind_parse_rejects_empty_value() {
-        assert!(OutputSinkKind::parse("").is_err());
-    }
-
-    #[test]
     fn mqtt_session_unset_defaults_to_persistent_with_stable_client_id() -> Result<()> {
         let (clean_session, client_id) = mqtt_session(None, "ingest".to_string())?;
 
@@ -526,7 +469,9 @@ mod tests {
     #[test]
     fn test_config_requires_nonempty_routes_file() {
         for value in [None, Some(String::new()), Some("  ".to_string())] {
-            assert!(required_routes_file(value).is_err());
+            for name in ["INGEST_ROUTES_FILE", "INGEST_SINKS_FILE"] {
+                assert!(required_file(value.clone(), name).is_err());
+            }
         }
     }
 
@@ -538,12 +483,11 @@ mod tests {
 
     #[test]
     fn test_wal_capacity_rejects_nonpositive_or_invalid_limits() {
-        for name in ["WAL_MAX_BYTES", "QUARANTINE_MAX_BYTES"] {
-            for value in [None, Some("0"), Some("-1"), Some("invalid")] {
-                let error = required_positive_u64(value.map(str::to_owned), name)
-                    .expect_err("invalid byte limit must fail");
-                assert!(format!("{error:#}").contains(name));
-            }
+        let name = "QUARANTINE_MAX_BYTES";
+        for value in [None, Some("0"), Some("-1"), Some("invalid")] {
+            let error = required_positive_u64(value.map(str::to_owned), name)
+                .expect_err("invalid byte limit must fail");
+            assert!(format!("{error:#}").contains(name));
         }
     }
 
@@ -560,7 +504,7 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         for missing in [
-            "WAL_MAX_BYTES",
+            "WAL_DIR",
             "QUARANTINE_DIR",
             "QUARANTINE_MAX_BYTES",
             "WAL_QUEUE_CAPACITY",
@@ -574,20 +518,15 @@ mod tests {
                 .env_clear()
                 .env(CHILD, missing)
                 .env("INGEST_ROUTES_FILE", "routes.json")
+                .env("INGEST_SINKS_FILE", "sinks.json")
                 .env("INPUT_SOURCE", "mqtt")
                 .env("MQTT_HOST", "localhost")
                 .env("MQTT_PORT", "1883")
                 .env("MQTT_CLIENT_ID", "test")
                 .env("MQTT_TOPIC_DLQ", "test/dlq")
-                .env("OUTPUT_SINK", "influx")
-                .env("INFLUX_URL", "http://localhost:8086")
-                .env("INFLUX_ORG", "test")
-                .env("INFLUX_BUCKET", "test")
-                .env("INFLUX_TOKEN", "test")
                 .env("BATCH_SIZE", "1")
                 .env("FLUSH_INTERVAL_MS", "1")
                 .env("WAL_DIR", dir.path().join("wal"))
-                .env("WAL_MAX_BYTES", "268435456")
                 .env("QUARANTINE_DIR", dir.path().join("quarantine"))
                 .env("QUARANTINE_MAX_BYTES", "268435456")
                 .env("METRICS_BIND", "127.0.0.1:9090")

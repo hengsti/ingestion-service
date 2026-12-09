@@ -43,8 +43,9 @@ cargo doc --all-features --no-deps
 | Routing/schema | `src/infrastructure/router.rs`, `src/infrastructure/schema.rs` | Topic route and JSON Schema validation |
 | Input source | `src/infrastructure/source/` | `Source`/`DlqPublisher`, MQTT implementation, and ingest dispatch |
 | Cache API | `src/infrastructure/cache/` | Configured latest-state cache and HTTP/SSE API |
-| Output sink | `src/infrastructure/sink/` | `Sink`/`Encoder`, Influx sink, and line-protocol point builder |
-| WAL | `src/infrastructure/wal/` | Segment writer, subscription, cursor, recovery, forwarder |
+| Named output journals | `src/infrastructure/output.rs` | Per-sink journal ownership, replay identity, and startup |
+| Output sink | `src/infrastructure/sink/` | `Sink`/`Encoder`, named Influx outputs, and line-protocol point builder |
+| WAL | `src/infrastructure/wal/` | Independent segment writers, subscriptions, cursors, recovery, and forwarders |
 
 ## Add a calculation
 
@@ -108,7 +109,7 @@ history-dependent calculations.
 |---|---|
 | `tests/pipeline_end_to_end.rs` | Full pipeline happy paths and failure paths |
 | `tests/http_cache.rs` | Cache HTTP API behavior |
-| `tests/batcher.rs` | Influx sink and WAL forwarder behavior |
+| `tests/batcher.rs`, `tests/output_journals.rs`, `tests/fan_out.rs` | Sink forwarding, independent journal ownership, and durable fan-out |
 | `tests/common/mod.rs` | Shared integration test helpers |
 | `tests/broker_integration.rs`, `tests/common/broker.rs` | Isolated real EMQX/InfluxDB process driver and baseline probes |
 
@@ -139,6 +140,8 @@ input plus two publications queued while ingest is offline), and sink outage/aut
 recovery. A mixed type-conflict batch demonstrates partial Influx acceptance without cursor
 advance and replays the whole batch into a fresh scenario-owned bucket. No existing bucket,
 journal, or quarantine record is deleted to repair it.
+`test_two_influx_outputs_drain_independently_during_outage_and_shutdown` verifies that one
+blocked output does not stop another output's forwarder and that shutdown handles both.
 
 `ingest-it` is a local example, not a shared CI project. For simultaneous runs use separate
 projects and set `INGEST_IT_PROJECT` to the exact project used by Compose:
@@ -176,11 +179,10 @@ retention are recorded in `broker-settings.txt` (currently infinity and one day 
 These test settings do not establish the deployed broker's persistence, publisher QoS,
 outage budget, filesystem quota, or ARM64 capacity.
 
-The generated mutable v1 bundle reuses the frozen `tests/fixtures/routes/shipped-v1.json`,
-the shipped schemas, and the existing synthetic Zigbee fixture. It removes the shipped routes'
-explicit sink targets so every synthetic route uses the scenario's `INFLUX_BUCKET`, including
-scenario-owned recovery buckets. Only test mappings add a scalar string `test_id`; no
-production per-event tags are introduced. Recovery publications use distinct device identities or millisecond timestamps
+The generated mutable v3 bundle reuses the shipped route mappings, schemas, and synthetic
+Zigbee fixture. It supplies explicit named sink targets and a v1 sinks file for each isolated
+scenario, including scenario-owned recovery buckets. Only test mappings add a scalar string
+`test_id`; no production per-event tags are introduced. Recovery publications use distinct device identities or millisecond timestamps
 and compare actual output/quarantine ID sets, allowing duplicates but failing omissions or
 unexpected IDs. The separate collision test deliberately shares a point identity and verifies
 field merge plus last-value overwrite; Influx is not an event ledger. QoS 0 is observed as a
@@ -248,10 +250,11 @@ Never point this command at the Server project or production volume names.
 ## Add a telemetry route
 
 1. Add or update raw/output schemas under `config/schemas/`.
-2. In a v2 bundle, add an `id`/`topic`/optional `sink_target` binding to a family with the
-   same mapping, or create a family file with its identity source, measurement, mappings,
-   timestamp and optional calculations/cache setting. List new files in `config/routes.json`.
-   V1 bundles continue to use inline routes. Keep production assignments in Server configuration.
+2. In a v3 bundle, add an `id`/`topic` binding with an explicit `outputs` array to a family
+   with the same mapping, or create a family file with its identity source, measurement,
+   mappings, timestamp and optional calculations/cache setting. Every referenced sink and
+   target must be valid in the named sinks configuration. List new files in
+   `config/routes.json`. Keep production assignments in Server configuration.
 3. Use schema paths relative to the root manifest, including inside family files. The bundle is compiled at startup;
    invalid schemas, duplicate route IDs, overlapping filters, conflicting names,
    control characters in static output text, and incompatible field types fail startup.

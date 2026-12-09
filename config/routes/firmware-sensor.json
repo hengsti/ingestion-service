@@ -3,7 +3,12 @@
     {
       "id": "firmware-sensor",
       "topic": "smarthome/+/bme680",
-      "sink_target": "sensors"
+      "outputs": [
+        {
+          "sink": "history",
+          "target": "sensors"
+        }
+      ]
     }
   ],
   "mapping": {

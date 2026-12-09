@@ -39,10 +39,11 @@ pub struct TelemetryRecord {
     pub timestamp_ms: i64,
     /// Explicit string-valued tags, including the reserved device identity tag.
     pub tags: BTreeMap<String, String>,
-    /// Explicit typed fields, including the reserved retained flag.
+    /// Explicit typed fields, including a retained flag when supplied by the source.
     pub fields: BTreeMap<String, TelemetryValue>,
     /// Concrete topic name that supplied the payload.
     pub source_topic: String,
-    /// Whether the source marked this message as retained.
-    pub retained: bool,
+    /// Retained status when supplied by the input source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained: Option<bool>,
 }

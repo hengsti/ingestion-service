@@ -12,17 +12,18 @@ use std::sync::{
     Arc,
 };
 
+use std::time::Duration;
+
 use anyhow::{bail, Context, Result};
 use config::Config;
 use infrastructure::cache::{http, state::CacheState};
-use infrastructure::operations::Operations;
+use infrastructure::operations::{Operations, OutputOperation};
+use infrastructure::output::OutputJournals;
 use infrastructure::prometheus::MetricsServer;
 use infrastructure::quarantine::Quarantine;
-use infrastructure::router::RouteSet;
 use infrastructure::source::{build_source, IngestDispatcher, IngestJob};
 use infrastructure::wal::forwarder::run_forwarder;
 use infrastructure::wal::types::WalOptions;
-use infrastructure::wal::wal::Wal;
 use pipeline::{
     context::PipelineContext,
     runner::PipelineRunner,
@@ -40,9 +41,9 @@ use tracing::{error, info, warn};
 
 use crate::infrastructure::sink::build_output;
 
-struct ForwarderLivenessGuard(Arc<AtomicBool>);
+struct SourceLivenessGuard(Arc<AtomicBool>);
 
-impl Drop for ForwarderLivenessGuard {
+impl Drop for SourceLivenessGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Relaxed);
     }
@@ -152,13 +153,28 @@ async fn main() -> Result<()> {
     let cfg = Config::from_env()?;
     info!(?cfg, "starting ingestion service");
 
-    let route_bundle = config::routes::load(&cfg.routes_file)?;
+    let (configs, routes) = cfg.compile_outputs()?;
     let dlq_topic = cfg.dlq_topic.clone();
-    let routes = Arc::new(RouteSet::compile(
-        route_bundle,
-        &dlq_topic,
-        &cfg.influx.as_ref().context("missing influx config")?.bucket,
-    )?);
+    let routes = Arc::new(routes);
+    let required_outputs: Vec<_> = (0..configs.len())
+        .map(|index| routes.uses_sink(index))
+        .collect();
+    let adapters = configs
+        .iter()
+        .map(|config| {
+            build_output(&config.backend).with_context(|| format!("building sink '{}'", config.id))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    // Check the locked output layout before recovery can change either journal.
+    let mut journals = OutputJournals::open(
+        cfg.wal_dir.clone(),
+        cfg.quarantine_dir.clone(),
+        &configs,
+        cfg.wal_segment_bytes,
+        cfg.wal_queue_capacity,
+    )
+    .await?;
 
     // Cache / HTTP state.
     let app_state = CacheState::new(cfg.cache_ttl_ms, cfg.cache_buffer);
@@ -175,29 +191,39 @@ async fn main() -> Result<()> {
     let quarantine = Arc::new(quarantine);
     let quarantine_capacity = quarantine.capacity_handle();
 
-    // WAL, configured sink, and forwarder.
-    let (wal, wal_sub) = Wal::open_output(WalOptions {
-        dir: cfg.wal_dir.clone(),
-        max_bytes: cfg.wal_max_bytes,
-        segment_bytes: cfg.wal_segment_bytes,
-        queue_capacity: cfg.wal_queue_capacity,
-    })
-    .await?;
-    let wal = Arc::new(wal);
-    let wal_capacity = wal.capacity_handle();
-    let forwarder_state = wal_sub.forwarder_state();
-    let forwarder_alive = forwarder_state.liveness_handle();
+    let (flush_tx, flush_rx) = watch::channel(false);
+    let (persistence_stop_tx, persistence_stop_rx) = watch::channel(false);
+    let mut forwarders = JoinSet::new();
+    let mut pending_forwarders = Vec::with_capacity(configs.len());
+    let mut forwarder_ids = Vec::with_capacity(configs.len());
+    let mut output_states = Vec::with_capacity(configs.len());
+    let mut wals = Vec::with_capacity(configs.len());
+    let mut encoders = Vec::with_capacity(configs.len());
+    let batch_size = cfg.batch_size;
+    let flush_interval_ms = cfg.flush_interval_ms;
+    for (index, ((config, (wal, subscriber)), (encoder, sink))) in configs
+        .iter()
+        .zip(std::mem::take(&mut journals.outputs))
+        .zip(adapters)
+        .enumerate()
+    {
+        let output = OutputOperation::new(
+            Arc::from(config.id.as_str()),
+            config.backend.name(),
+            required_outputs[index],
+            subscriber.forwarder_state(),
+            wal.capacity_handle(),
+        );
+        output_states.push(output.clone());
+        pending_forwarders.push((subscriber, sink, output));
+        wals.push(Arc::new(wal));
+        encoders.push(encoder);
+    }
     let operations = Arc::new(Operations::new(
         source_ready.clone(),
-        forwarder_state,
-        wal_capacity.clone(),
+        output_states,
         quarantine_capacity.clone(),
     ));
-    let (wal_used_bytes, wal_max_bytes) = wal.capacity_bytes();
-    info!(
-        wal_used_bytes,
-        wal_max_bytes, "journal capacity initialized"
-    );
 
     let http_state = app_state.clone();
     let cache_bind = cfg.cache_bind.clone();
@@ -217,20 +243,21 @@ async fn main() -> Result<()> {
     let _metrics_server =
         MetricsServer::start(&cfg.metrics_bind, &routes, operations.clone()).await?;
 
-    let (encoder, sink) = build_output(&cfg)?;
-
-    let batch_size = cfg.batch_size;
-    let flush_interval_ms = cfg.flush_interval_ms;
-    let forwarder_alive_task = forwarder_alive.clone();
-    let (persistence_stop_tx, persistence_stop_rx) = watch::channel(false);
-    let forwarder_stopped_tx = persistence_stop_tx.clone();
-
-    let mut forwarder_task = tokio::spawn(async move {
-        let _liveness = ForwarderLivenessGuard(forwarder_alive_task);
-        let result = run_forwarder(wal_sub, sink, batch_size, flush_interval_ms).await;
-        let _ = forwarder_stopped_tx.send(true);
-        result
-    });
+    for (subscriber, sink, output) in pending_forwarders {
+        let flush = flush_rx.clone();
+        let task = forwarders.spawn(async move {
+            run_forwarder(
+                subscriber,
+                sink,
+                batch_size,
+                flush_interval_ms,
+                output,
+                flush,
+            )
+            .await
+        });
+        forwarder_ids.push(task.id());
+    }
 
     // Input source.
     let (source, dlq_publisher) = build_source(&cfg, routes.as_ref(), operations.clone()).await?;
@@ -241,11 +268,9 @@ async fn main() -> Result<()> {
             .add_stage(DecodeStage::new())
             .add_stage(ValidateRawStage::new(routes.clone()))
             .add_stage(TelemetryMappingStage::new())
-            .add_stage(ValidateOutputStage::new(encoder.clone()))
+            .add_stage(ValidateOutputStage::new(encoders))
             .add_stage(CacheUpdateStage::new(app_state.clone()))
-            .add_stage(
-                PersistStage::new(wal.clone(), encoder).with_stop_signal(persistence_stop_rx),
-            )
+            .add_stage(PersistStage::new(wals.clone()).with_stop_signal(persistence_stop_rx))
             .add_stage(ObserveStage::new())
             .with_failure_stage(DlqPublishStage::new(
                 dlq_publisher,
@@ -284,20 +309,20 @@ async fn main() -> Result<()> {
                 };
 
                 let mut ctx = PipelineContext::new_with_metadata(
-                    job.topic.clone(),
+                    job.topic,
                     job.payload,
                     job.received_at_ms,
-                    job.retained,
+                    job.metadata.retained,
                 );
                 ctx.set_receive_sequence(job.receive_sequence);
-                ctx.set_qos(job.qos);
-                if job.qos == 0 {
-                    ctx.mark_rejection("MQTT QoS 0 is not recoverable by the broker");
+                ctx.set_qos(job.metadata.qos);
+                if let Some(reason) = job.rejection {
+                    ctx.mark_rejection(reason.reason());
                 }
                 let outcome = pipeline.run(&mut ctx).await;
                 if let Some(acknowledgement) = job.acknowledgement {
                     if !acknowledgement.complete(outcome).await {
-                        warn!(topic = %ctx.topic(), "MQTT acknowledgement result could not be returned to source");
+                        warn!(topic = %ctx.topic(), "pipeline outcome could not be returned to source");
                     }
                 }
             }
@@ -309,152 +334,136 @@ async fn main() -> Result<()> {
 
     // Source task dispatches into the worker queue via `IngestDispatcher`.
     let dispatcher = IngestDispatcher::new(job_txs.clone());
-    let source_future = source.run(dispatcher, shutdown_rx.clone());
+    let (source_stop_tx, source_stop_rx) = watch::channel(false);
+    let source_future = source.run(dispatcher, source_stop_rx);
     let source_ready_task = source_ready.clone();
     let mut source_task = tokio::spawn(async move {
-        let _liveness = ForwarderLivenessGuard(source_ready_task);
+        let _liveness = SourceLivenessGuard(source_ready_task);
         source_future.await
     });
 
-    // Wait for ctrl-c, SIGTERM, the HTTP task, or the input source, then signal shutdown.
-    let mut fatal_err: Option<anyhow::Error> = None;
-    let mut source_task_handled = false;
-    let mut forwarder_task_handled = false;
+    let mut fatal_err = None;
+    let mut source_joined = false;
+    let mut intake_stopped = false;
+    let mut writer_health = tokio::time::interval(Duration::from_millis(100));
+    writer_health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let shutdown_request = shutdown_request();
+    tokio::pin!(shutdown_request);
 
-    tokio::select! {
-        () = async {
-            #[cfg(all(feature = "integration-test-hooks", debug_assertions))]
-            if let Some(dir) = std::env::var_os("INGEST_TEST_HOOK_DIR").map(std::path::PathBuf::from) {
-                while !dir.join("shutdown.request").exists() {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    loop {
+        let intake_failure = tokio::select! {
+            () = &mut shutdown_request => break,
+            res = &mut _http_task => {
+                fatal_err.get_or_insert_with(|| match res {
+                    Ok(()) => anyhow::anyhow!("HTTP server stopped unexpectedly"),
+                    Err(error) => error.into(),
+                });
+                break;
+            }
+            result = &mut source_task, if !source_joined => {
+                source_joined = true;
+                if !intake_stopped {
+                    match result {
+                        Ok(Ok(())) => info!("input source stopped"),
+                        Ok(Err(err)) => { fatal_err.get_or_insert(err); }
+                        Err(err) => { fatal_err.get_or_insert(err.into()); }
+                    }
+                    break;
                 }
-                return;
+                None
             }
-            std::future::pending::<()>().await;
-        } => {
-            info!("test shutdown requested");
-            let _ = shutdown_tx.send(true);
-        }
-
-        res = tokio::signal::ctrl_c() => {
-            match res {
-                Ok(()) => info!("shutdown signal received"),
-                Err(err) => error!(error = %err, "failed to listen for ctrl-c"),
+            result = forwarders.join_next_with_id(), if !forwarders.is_empty() => {
+                let Some(result) = result else { continue; };
+                let (task, error) = match result {
+                    Ok((task, Ok(()))) => (task, anyhow::anyhow!("forwarder exited before shutdown")),
+                    Ok((task, Err(error))) => (task, error),
+                    Err(error) => (error.id(), error.into()),
+                };
+                let index = forwarder_ids.iter().position(|id| *id == task)
+                    .expect("forwarder task belongs to one configured sink");
+                error!(sink = %configs[index].id, %error, "output forwarder stopped");
+                required_outputs[index].then_some(error)
             }
-            let _ = shutdown_tx.send(true);
-        }
-
-        res = wait_for_sigterm() => {
-            match res {
-                Ok(()) => info!("SIGTERM received"),
-                Err(err) => error!(error = %err, "failed to listen for sigterm"),
+            result = workers.join_next(), if !workers.is_empty() => {
+                Some(match result {
+                    Some(Ok(Err(error))) => error,
+                    Some(Err(error)) => error.into(),
+                    _ => anyhow::anyhow!("pipeline worker stopped unexpectedly"),
+                })
             }
-            let _ = shutdown_tx.send(true);
-        }
-
-        res = &mut _http_task => {
-            match res {
-                Ok(()) => error!("HTTP server stopped unexpectedly"),
-                Err(err) => error!(error = %err, "HTTP server task panicked"),
-            }
-            let _ = shutdown_tx.send(true);
-        }
-
-        res = &mut source_task => {
-            source_task_handled = true;
-            let _ = shutdown_tx.send(true);
-
-            match res {
-                Ok(Ok(())) => info!("input source stopped"),
-                Ok(Err(err)) => {
-                    source_ready.store(false, Ordering::Relaxed);
-                    error!(error = %err, "input source failed");
-                    fatal_err = Some(err);
-                }
-                Err(join_err) => {
-                    source_ready.store(false, Ordering::Relaxed);
-                    error!(error = %join_err, "input source task panicked");
-                    fatal_err = Some(join_err.into());
+            _ = writer_health.tick(), if !intake_stopped => {
+                if !quarantine_capacity.is_writable() {
+                    Some(anyhow::anyhow!("quarantine journal writer failed"))
+                } else {
+                    wals.iter().enumerate()
+                    .filter(|(index, _)| required_outputs[*index])
+                    .find_map(|(index, wal)| wal.writer_failure()
+                        .map(|error| anyhow::anyhow!("WAL writer for sink '{}' failed: {error}", configs[index].id)))
                 }
             }
-        }
-
-        res = &mut forwarder_task => {
-            forwarder_task_handled = true;
-            source_ready.store(false, Ordering::Relaxed);
-            forwarder_alive.store(false, Ordering::Relaxed);
-            let err = match res {
-                Ok(Ok(())) => anyhow::anyhow!("WAL forwarder stopped unexpectedly"),
-                Ok(Err(err)) => err,
-                Err(join_err) => join_err.into(),
-            };
-            error!(error = %err, "WAL forwarder stopped unexpectedly");
-            fatal_err = Some(err);
-            let _ = shutdown_tx.send(true);
-        }
-
-        res = workers.join_next() => {
-            let err = match res {
-                Some(Ok(Err(err))) => err,
-                Some(Err(err)) => err.into(),
-                _ => anyhow::anyhow!("pipeline worker stopped unexpectedly"),
-            };
-            error!(error = %err, "pipeline worker stopped unexpectedly");
-            fatal_err = Some(err);
-            let _ = shutdown_tx.send(true);
+        };
+        if let Some(error) = intake_failure {
+            if !intake_stopped {
+                error!(%error, "durable intake stopped");
+                intake_stopped = true;
+                operations.accepting.store(false, Ordering::Relaxed);
+                source_ready.store(false, Ordering::Relaxed);
+                let _ = persistence_stop_tx.send(true);
+                let _ = source_stop_tx.send(true);
+            }
+            fatal_err.get_or_insert(error);
         }
     }
 
     operations.accepting.store(false, Ordering::Relaxed);
     source_ready.store(false, Ordering::Relaxed);
-
-    // Join the source task if shutdown was triggered by ctrl-c or the HTTP
-    // task, so its senders drop before the worker channels close below.
-    if !source_task_handled {
-        match source_task.await {
-            Ok(Ok(())) => info!("input source stopped"),
-            Ok(Err(err)) => {
-                source_ready.store(false, Ordering::Relaxed);
-                error!(error = %err, "input source failed");
-                fatal_err = Some(err);
-            }
-            Err(join_err) => {
-                source_ready.store(false, Ordering::Relaxed);
-                error!(error = %join_err, "input source task panicked");
-                fatal_err = Some(join_err.into());
-            }
-        }
-    }
-
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let _ = source_stop_tx.send(true);
+    let _ = shutdown_tx.send(true);
+    let _ = flush_tx.send(true);
     drop(job_txs);
 
-    let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    drain_workers(&mut workers, &persistence_stop_tx, drain_deadline).await;
-
-    // Drop both `Arc<Wal>` handles (pipeline's and main's) so the writer
-    // closes its channel, flushes, and lets the forwarder drain.
-    drop(pipeline);
-    drop(quarantine);
-    drop(wal);
-
-    if !forwarder_task_handled {
-        match tokio::time::timeout_at(drain_deadline, &mut forwarder_task).await {
-            Ok(Ok(Ok(()))) => info!("wal forwarder drained cleanly"),
-            Ok(Ok(Err(err))) => {
-                error!(error = %err, "wal forwarder failed during drain");
-                fatal_err.get_or_insert(err);
-            }
-            Ok(Err(err)) => {
-                error!(error = %err, "wal forwarder task failed during drain");
-                fatal_err.get_or_insert(err.into());
-            }
-            Err(_) => {
-                warn!(
-                    "wal forwarder drain deadline reached; uncommitted entries remain for replay"
-                );
-                forwarder_task.abort();
+    let drain_source = async {
+        if !source_joined {
+            match tokio::time::timeout_at(drain_deadline, &mut source_task).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => {
+                    fatal_err.get_or_insert(error);
+                }
+                Ok(Err(error)) => {
+                    fatal_err.get_or_insert(error.into());
+                }
+                Err(_) => source_task.abort(),
             }
         }
+    };
+    tokio::join!(
+        drain_source,
+        drain_workers(&mut workers, &persistence_stop_tx, drain_deadline)
+    );
+    drop(pipeline);
+    drop(quarantine);
+    drop(wals);
+
+    let drain_forwarders = async {
+        while let Some(result) = forwarders.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    fatal_err.get_or_insert(error);
+                }
+                Err(error) => {
+                    fatal_err.get_or_insert(error.into());
+                }
+            }
+        }
+    };
+    if tokio::time::timeout_at(drain_deadline, drain_forwarders)
+        .await
+        .is_err()
+    {
+        warn!("output drain deadline reached; uncommitted entries remain for replay");
+        forwarders.shutdown().await;
     }
 
     info!("ingestion service stopped");
@@ -463,6 +472,29 @@ async fn main() -> Result<()> {
     match fatal_err {
         Some(err) => Err(err),
         None => Ok(()),
+    }
+}
+
+async fn shutdown_request() {
+    tokio::select! {
+        () = async {
+            #[cfg(all(feature = "integration-test-hooks", debug_assertions))]
+            if let Some(dir) = std::env::var_os("INGEST_TEST_HOOK_DIR").map(std::path::PathBuf::from) {
+                while !dir.join("shutdown.request").exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                return;
+            }
+            std::future::pending::<()>().await;
+        } => info!("test shutdown requested"),
+        result = tokio::signal::ctrl_c() => match result {
+            Ok(()) => info!("shutdown signal received"),
+            Err(error) => error!(%error, "failed to listen for ctrl-c"),
+        },
+        result = wait_for_sigterm() => match result {
+            Ok(()) => info!("SIGTERM received"),
+            Err(error) => error!(%error, "failed to listen for sigterm"),
+        },
     }
 }
 
@@ -485,15 +517,11 @@ fn run_config_check_command() -> Result<bool> {
 
 fn check_config() -> Result<()> {
     let cfg = Config::from_env()?;
-    let route_bundle = config::routes::load(&cfg.routes_file)?;
-    let routes = RouteSet::compile(
-        route_bundle,
-        &cfg.dlq_topic,
-        &cfg.influx.as_ref().context("missing influx config")?.bucket,
-    )?;
+    let (sinks, routes) = cfg.compile_outputs()?;
     println!(
-        "Configuration is valid ({} routes).",
-        routes.subscriptions().len()
+        "Configuration is valid ({} routes, {} sinks).",
+        routes.subscriptions().len(),
+        sinks.len(),
     );
     Ok(())
 }
@@ -504,10 +532,10 @@ mod tests {
     use bytes::Bytes;
 
     #[test]
-    fn forwarder_liveness_guard_marks_task_not_alive_when_dropped() {
+    fn source_liveness_guard_marks_task_not_alive_when_dropped() {
         let alive = Arc::new(AtomicBool::new(true));
 
-        drop(ForwarderLivenessGuard(alive.clone()));
+        drop(SourceLivenessGuard(alive.clone()));
 
         assert!(!alive.load(Ordering::Relaxed));
     }
@@ -592,8 +620,8 @@ mod tests {
             payload: Bytes::from_static(b"{\"device_id\":\"dev-1\"}"),
             received_at_ms: 1,
             receive_sequence: 0,
-            retained: false,
-            qos: 1,
+            metadata: Default::default(),
+            rejection: None,
             acknowledgement: None,
         })
         .unwrap();
@@ -616,8 +644,8 @@ mod tests {
             payload: Bytes::from_static(b"{\"device_id\":\"dev-1\"}"),
             received_at_ms: 1,
             receive_sequence: 0,
-            retained: false,
-            qos: 1,
+            metadata: Default::default(),
+            rejection: None,
             acknowledgement: None,
         })
         .unwrap();
@@ -626,8 +654,8 @@ mod tests {
             payload: Bytes::from_static(b"{\"device_id\":\"dev-2\"}"),
             received_at_ms: 2,
             receive_sequence: 0,
-            retained: true,
-            qos: 1,
+            metadata: Default::default(),
+            rejection: None,
             acknowledgement: None,
         })
         .unwrap();

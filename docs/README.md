@@ -1,6 +1,6 @@
 # smarthome-ingest Documentation
 
-`smarthome-ingest` is a Rust service that consumes smart home telemetry from a configurable input source (MQTT today), validates and normalizes it, stores pre-rendered sink payloads in a local write-ahead log (WAL), and forwards batches to a configurable output sink (InfluxDB v2 today). Invalid messages are published to a DLQ on the active input source. The latest sensor values are also exposed through HTTP and Server-Sent Events (SSE).
+`smarthome-ingest` consumes smart-home telemetry from MQTT, validates and normalizes it, fans each record out to its configured named outputs, and forwards each output's pre-rendered payload from an independent WAL (InfluxDB v2 is the implemented backend). Deterministic invalid messages are durably quarantined before supplementary DLQ publication on the active input source. The latest sensor values are also exposed through HTTP and Server-Sent Events (SSE).
 
 This documentation follows the Diataxis model:
 
@@ -32,11 +32,12 @@ These docs are written for:
 | `src/infrastructure/router.rs` | Route bundle compilation, topic filters, schemas, mapping, and calculations |
 | `src/infrastructure/schema.rs` | JSON Schema loading and validation from the configured route bundle |
 | `src/infrastructure/cache/` | Latest sensor state cache and HTTP/SSE API |
-| `src/infrastructure/sink/` | `Sink`/`Encoder` traits, the InfluxDB implementation, and the line protocol point builder |
-| `src/infrastructure/wal/` | WAL writer, reader subscription, cursor, recovery, and forwarder |
-| `config/routes.json`, `config/routes/`, `config/schemas/` | Shipped manifest, route families and runtime-loaded raw/output schemas |
+| `src/infrastructure/sink/` | `Sink`/`Encoder` traits, named InfluxDB outputs, and the line protocol point builder |
+| `src/infrastructure/output.rs` | Named output journal ownership, replay identity, and output WAL startup |
+| `src/infrastructure/wal/` | Independent WAL writers, reader subscriptions, cursors, recovery, and forwarders |
+| `config/routes.json`, `config/routes/`, `config/schemas/`, `config/sinks.json` | Shipped v3 route manifest, route families, schemas, and named output configuration |
 | `config/examples/climate/` | Synthetic copyable route, schemas, and environment reference |
-| `config/examples/families/` | V2 manifest with shared mappings, multiple bindings and destinations |
+| `config/examples/families/` | V3 manifest with shared mappings, multiple bindings, and explicit outputs |
 | `tests/` | Integration tests for pipeline, cache API, batching, and sink forwarding |
 | `.github/workflows/` | CI and CD workflows |
 
@@ -50,10 +51,11 @@ Input source (MQTT today)
   -> typed mapping/calculations
   -> output validation
   -> optional cache update
-  -> synced WAL append (payload rendered by the active sink's Encoder)
+  -> fan-out to each selected named output
+  -> synced append to each independent output WAL
   -> metrics observation
-  -> WAL forwarder
-  -> output sink (InfluxDB v2 today)
+  -> independently supervised WAL forwarders
+  -> named output instances (InfluxDB v2 today)
 ```
 
 Deterministic invalid input is durably quarantined before a supplementary DLQ publication.

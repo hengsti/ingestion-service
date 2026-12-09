@@ -5,7 +5,6 @@ use serde_json::{json, Value};
 
 use smarthome_ingest::{
     config::routes,
-    infrastructure::router::RouteSet,
     pipeline::{context::PipelineContext, outcome::PipelineOutcome},
 };
 
@@ -50,7 +49,7 @@ async fn bridge_health_persists_typed_metrics_with_publisher_time_without_cachin
     let record = context.telemetry_record()?;
     assert_eq!(record.timestamp_ms, 1_794_382_773_699);
     assert!(cache.snapshot_device(&record.device_id).is_none());
-    let routes = RouteSet::compile(routes::load("config/routes.json")?, "test/dlq", "fallback")?;
+    let routes = common::compile_routes(routes::load("config/routes.json")?, "test/dlq")?;
     assert!(routes.select("zigbee2mqtt/bridge/info").is_none());
     assert!(routes.select("zigbee2mqtt/bridge/health/extra").is_none());
     let schema = routes.select(TOPIC).context("health route")?;
@@ -90,9 +89,9 @@ async fn missing_devices_are_omitted_and_zero_and_false_bridge_values_are_preser
 
 #[test]
 fn bridge_health_schema_rejects_malformed_metrics_and_accepts_changing_device_sets() -> Result<()> {
-    let routes = RouteSet::compile(routes::load("config/routes.json")?, "test/dlq", "fallback")?;
+    let routes = common::compile_routes(routes::load("config/routes.json")?, "test/dlq")?;
     let route = routes.select(TOPIC).context("health route")?;
-    assert_eq!(route.sink_target(), "metrics");
+    assert_eq!(route.outputs()[0].target(), "metrics");
     let payload: Value = serde_json::from_str(PAYLOAD)?;
     for (pointer, value) in [
         ("/response_time", json!(0)),

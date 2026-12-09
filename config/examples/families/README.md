@@ -1,4 +1,4 @@
-# V2 route families
+# V3 route families
 
 This synthetic bundle uses JSON only. Set `INGEST_ROUTES_FILE` to this directory's
 `routes.json` and run the binary with the normal runtime environment and `--check-config`.
@@ -6,8 +6,9 @@ It validates offline and does not create journals or connect to MQTT/InfluxDB.
 See the [environment reference](../../../docs/configuration.md).
 
 The manifest explicitly selects two family files. `routes/climate.json` lists two
-bindings sharing one mapping, writing to `example-sensors` and `example-metrics`.
-`routes/health.json` uses a separate mapping and inherits `INFLUX_BUCKET`.
+bindings sharing one mapping, with explicit targets `example-sensors` and
+`example-metrics`; `routes/health.json` uses a separate mapping and explicit output.
+Each binding references a sink ID declared in the required `INGEST_SINKS_FILE`.
 Schemas, including a globally registered resource and climate output validation, live
 in `schemas/`. All their paths are relative to this directory, not to `routes/`.
 
@@ -26,4 +27,5 @@ Publish `{"code":-2}` to `example/health/unit-c` for an uncached health point ti
 at receipt. Bucket existence and permissions are not checked offline.
 
 There are no mapping overrides, recursive includes or automatic file discovery.
-For v1 compatibility and rollback, see [migration guidance](../../../docs/messages-and-routing.md#migrate-v1-to-v2).
+For the breaking migration and rollback constraints, see
+[v3 migration guidance](../../../docs/messages-and-routing.md#breaking-migration-to-v3).

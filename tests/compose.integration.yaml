@@ -29,7 +29,7 @@ services:
         max-size: 2m
         max-file: "1"
 
-  influxdb:
+  influxdb: &influx
     image: influxdb:2.7
     environment:
       DOCKER_INFLUXDB_INIT_MODE: setup
@@ -54,8 +54,18 @@ services:
         max-size: 2m
         max-file: "1"
 
+  influxdb-mirror:
+    <<: *influx
+    ports:
+      - "127.0.0.1:${INGEST_IT_INFLUX_MIRROR_PORT:-0}:8086"
+    volumes:
+      - influx-mirror-data:/var/lib/influxdb2
+      - influx-mirror-config:/etc/influxdb2
+
 volumes:
   emqx-data:
   emqx-log:
   influx-data:
   influx-config:
+  influx-mirror-data:
+  influx-mirror-config:

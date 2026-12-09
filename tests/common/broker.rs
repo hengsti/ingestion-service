@@ -16,6 +16,12 @@ use smarthome_ingest::infrastructure::wal::{codec, segment, types::WalEvent};
 const TIMEOUT: Duration = Duration::from_secs(60);
 const DIAGNOSTIC_BYTES: u64 = 64 * 1024;
 const TOKEN: &str = "synthetic-integration-token";
+pub const TOKEN_ENV: &str = "INGEST_IT_HISTORY_TOKEN";
+const MIRROR_TOKEN_ENV: &str = "INGEST_IT_MIRROR_TOKEN";
+pub const HISTORY_JOURNAL: &str = "wal/history";
+pub const MIRROR_JOURNAL: &str = "wal/mirror";
+const SENSOR_FAMILY: &str = "routes/firmware-sensor.json";
+const DEFAULT_WAL_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const USER: &str = "ingest-test";
 const PASSWORD: &str = "synthetic-test-password";
 
@@ -48,7 +54,9 @@ pub struct Harness {
     mqtt_port: u16,
     api_url: String,
     influx_url: String,
+    mirror_url: Option<String>,
     bucket: String,
+    pub wal_max_bytes: u64,
     cache_port: u16,
     metrics_port: u16,
     http: reqwest::Client,
@@ -141,8 +149,25 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn read_json(path: impl AsRef<Path>) -> Result<Value> {
+pub fn read_json(path: impl AsRef<Path>) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+pub fn sensor_family(dir: &Path) -> PathBuf {
+    dir.join(SENSOR_FAMILY)
+}
+
+fn copy_schema(config: &Path, dir: &Path, path: &Value) -> Result<()> {
+    let path = path.as_str().context("schema path")?;
+    let destination = dir.join(path);
+    fs::create_dir_all(destination.parent().context("schema directory")?)?;
+    fs::copy(config.join(path), destination)?;
+    Ok(())
+}
+
+fn write_json(path: impl AsRef<Path>, value: &Value) -> Result<()> {
+    fs::write(path, serde_json::to_vec_pretty(value)?)?;
+    Ok(())
 }
 
 async fn bounded_text(mut response: reqwest::Response) -> Result<String> {
@@ -161,48 +186,89 @@ async fn bounded_text(mut response: reqwest::Response) -> Result<String> {
 ///
 /// # Errors
 /// Returns an error on fixture I/O or malformed JSON.
-pub fn write_routes(dir: &Path) -> Result<()> {
-    let mut bundle = read_json(crate::common::write_v1_shipped_bundle(dir)?)?;
-    for route in bundle["routes"].as_array_mut().context("firmware routes")? {
-        // Each scenario owns its destination through INFLUX_BUCKET.
-        route
-            .as_object_mut()
-            .context("route object")?
-            .remove("sink_target");
-        route["fields"]["test_id"] = json!({"pointer": "/test_id", "type": "string"});
+pub fn write_routes(dir: &Path, target: &str) -> Result<()> {
+    let config = root().join("config");
+    let mut bundle = read_json(config.join("routes.json"))?;
+    for path in bundle["schema_resources"]
+        .as_object()
+        .context("schema resources")?
+        .values()
+    {
+        copy_schema(&config, dir, path)?;
     }
-    // Only the synthetic schema admits the scalar test oracle.
-    let shelly_schema_path = dir.join("schemas/shelly-plug.output.schema.json");
-    let mut shelly_schema = read_json(&shelly_schema_path)?;
-    shelly_schema["properties"]["fields"]["properties"]["test_id"] = json!({"type": "string"});
-    fs::write(shelly_schema_path, serde_json::to_vec(&shelly_schema)?)?;
-    let mut zigbee = read_json(
-        root()
-            .join("tests")
-            .join("fixtures")
-            .join("routes")
-            .join("zigbee-climate.json"),
-    )?;
-    let mut schema = read_json(
-        root()
-            .join("tests")
-            .join("fixtures")
-            .join("routes")
-            .join("zigbee-climate.schema.json"),
-    )?;
+    fs::create_dir(dir.join("routes"))?;
+    let families = bundle["route_files"]
+        .as_array_mut()
+        .context("route family paths")?;
+    for path in families.iter() {
+        let path = path.as_str().context("route family path")?;
+        let mut family = read_json(config.join(path))?;
+        copy_schema(&config, dir, &family["mapping"]["schema"])?;
+        if !family["mapping"]["output_schema"].is_null() {
+            copy_schema(&config, dir, &family["mapping"]["output_schema"])?;
+        }
+        family["mapping"]["fields"]["test_id"] = json!({"pointer": "/test_id", "type": "string"});
+        for binding in family["routes"].as_array_mut().context("route bindings")? {
+            binding["outputs"] = json!([{"sink":"history", "target":target}]);
+        }
+        write_json(dir.join(path), &family)?;
+    }
+    // The test oracle is included in the otherwise closed Shelly output schema.
+    let shelly_path = dir.join("schemas/shelly/shelly-plug.output.schema.json");
+    let mut shelly = read_json(&shelly_path)?;
+    shelly["properties"]["fields"]["properties"]["test_id"] = json!({"type": "string"});
+    write_json(shelly_path, &shelly)?;
+
+    let fixture = root().join("tests/fixtures/routes");
+    let mut zigbee = read_json(fixture.join("zigbee-climate.family.json"))?;
+    let mut schema = read_json(fixture.join("zigbee-climate.schema.json"))?;
     schema["properties"]["test_id"] = json!({"type": "string", "minLength": 1});
     schema["properties"]["time_ms"] = json!({"type": "integer", "minimum": 1});
-    fs::write(dir.join("zigbee.schema.json"), serde_json::to_vec(&schema)?)?;
-    let route = &mut zigbee["routes"][0];
-    route["schema"] = json!("zigbee.schema.json");
-    route["fields"]["test_id"] = json!({"pointer": "/test_id", "type": "string"});
-    route["timestamp"] = json!({"source": "payload", "pointer": "/time_ms", "format": "epoch_ms"});
-    bundle["routes"]
-        .as_array_mut()
-        .context("routes")?
-        .push(route.clone());
-    fs::write(dir.join("routes.json"), serde_json::to_vec_pretty(&bundle)?)?;
+    write_json(dir.join("zigbee.schema.json"), &schema)?;
+    zigbee["routes"][0]["outputs"] = json!([{"sink":"history", "target":target}]);
+    zigbee["mapping"]["schema"] = json!("zigbee.schema.json");
+    zigbee["mapping"]["fields"]["test_id"] = json!({"pointer": "/test_id", "type": "string"});
+    zigbee["mapping"]["timestamp"] =
+        json!({"source": "payload", "pointer": "/time_ms", "format": "epoch_ms"});
+    let path = "routes/synthetic-zigbee.json";
+    write_json(dir.join(path), &zigbee)?;
+    families.push(json!(path));
+    write_json(dir.join("routes.json"), &bundle)?;
     Ok(())
+}
+
+fn retarget_history(dir: &Path, target: &str) -> Result<()> {
+    let bundle = read_json(dir.join("routes.json"))?;
+    for path in bundle["route_files"]
+        .as_array()
+        .context("route family paths")?
+    {
+        let path = dir.join(path.as_str().context("route family path")?);
+        let mut family = read_json(&path)?;
+        for binding in family["routes"].as_array_mut().context("route bindings")? {
+            for output in binding["outputs"].as_array_mut().context("route outputs")? {
+                if output["sink"] == "history" {
+                    output["target"] = json!(target);
+                }
+            }
+        }
+        write_json(path, &family)?;
+    }
+    Ok(())
+}
+
+pub fn write_sinks(
+    dir: &Path,
+    history_url: &str,
+    mirror_url: Option<&str>,
+    budget: u64,
+) -> Result<()> {
+    let sink = |id, url, token_env, wal_max_bytes| json!({"id":id, "type":"influx", "url":url, "org":USER, "token_env":token_env, "wal_max_bytes":wal_max_bytes});
+    let mut sinks = vec![sink("history", history_url, TOKEN_ENV, budget)];
+    if let Some(url) = mirror_url {
+        sinks.push(sink("mirror", url, MIRROR_TOKEN_ENV, DEFAULT_WAL_MAX_BYTES));
+    }
+    write_json(dir.join("sinks.json"), &json!({"version":1,"sinks":sinks}))
 }
 
 /// Synthetic publications have distinct point identities/timestamps, not per-event tags.
@@ -288,7 +354,7 @@ impl Harness {
             .prefix("ingest-it-")
             .tempdir_in(artifacts)?;
         let dir = temp.path().to_path_buf();
-        write_routes(&dir)?;
+        write_routes(&dir, USER)?;
         let listeners = vec![
             TcpListener::bind(("127.0.0.1", 0))?,
             TcpListener::bind(("127.0.0.1", 0))?,
@@ -303,7 +369,9 @@ impl Harness {
             mqtt_port,
             api_url: format!("http://127.0.0.1:{api_port}"),
             influx_url: format!("http://127.0.0.1:{influx_port}"),
+            mirror_url: None,
             bucket: USER.to_owned(),
+            wal_max_bytes: DEFAULT_WAL_MAX_BYTES,
             cache_port: listeners[0].local_addr()?.port(),
             metrics_port: listeners[1].local_addr()?.port(),
             listeners,
@@ -385,6 +453,13 @@ impl Harness {
         overrides: &[(&str, &str)],
     ) -> Result<()> {
         ensure!(self.child.is_none(), "ingest child already running");
+        retarget_history(&self.dir, &self.bucket)?;
+        write_sinks(
+            &self.dir,
+            &self.influx_url,
+            self.mirror_url.as_deref(),
+            self.wal_max_bytes,
+        )?;
         let shutdown = self.dir.join("shutdown.request");
         if shutdown.exists() {
             fs::remove_file(shutdown)?;
@@ -398,8 +473,8 @@ impl Harness {
             "after_quarantine",
             "ack_queued",
             "after_dispatch",
-            "wal_write",
-            "wal_sync",
+            "history_write",
+            "history_sync",
             "quarantine_write",
             "quarantine_sync",
         ] {
@@ -436,13 +511,10 @@ impl Harness {
                 ("MQTT_PASSWORD", PASSWORD),
                 ("MQTT_CLEAN_SESSION", "false"),
                 ("MQTT_TOPIC_DLQ", "ingest-it/dlq"),
-                ("OUTPUT_SINK", "influx"),
-                ("INFLUX_ORG", USER),
-                ("INFLUX_BUCKET", USER),
-                ("INFLUX_TOKEN", TOKEN),
+                (TOKEN_ENV, TOKEN),
+                (MIRROR_TOKEN_ENV, TOKEN),
                 ("BATCH_SIZE", "1"),
                 ("FLUSH_INTERVAL_MS", "50"),
-                ("WAL_MAX_BYTES", "16777216"),
                 ("QUARANTINE_MAX_BYTES", "16777216"),
                 ("WAL_SEGMENT_BYTES", "1048576"),
                 ("WAL_QUEUE_CAPACITY", "16"),
@@ -452,9 +524,8 @@ impl Harness {
             ])
             .env("MQTT_PORT", self.mqtt_port.to_string())
             .env("MQTT_CLIENT_ID", &self.client_id)
-            .env("INFLUX_URL", &self.influx_url)
-            .env("INFLUX_BUCKET", &self.bucket)
             .env("INGEST_ROUTES_FILE", self.dir.join("routes.json"))
+            .env("INGEST_SINKS_FILE", self.dir.join("sinks.json"))
             .env("WAL_DIR", self.dir.join("wal"))
             .env("QUARANTINE_DIR", self.dir.join("quarantine"))
             .env("CACHE_BIND", format!("127.0.0.1:{}", self.cache_port))
@@ -686,6 +757,18 @@ impl Harness {
     /// # Errors
     /// Returns an error on query failure or missing point timeout.
     pub async fn query_fields(&self, test_id: &str) -> Result<String> {
+        self.query_fields_at(&self.influx_url, test_id, "csv").await
+    }
+
+    pub async fn query_mirror(&self, test_id: &str) -> Result<String> {
+        let url = self
+            .mirror_url
+            .as_deref()
+            .context("configured mirror endpoint")?;
+        self.query_fields_at(url, test_id, "mirror.csv").await
+    }
+
+    async fn query_fields_at(&self, url: &str, test_id: &str, suffix: &str) -> Result<String> {
         ensure!(
             test_id
                 .bytes()
@@ -699,7 +782,7 @@ impl Harness {
         loop {
             let response = bounded_text(
                 self.http
-                    .post(format!("{}/api/v2/query?org={USER}", self.influx_url))
+                    .post(format!("{url}/api/v2/query?org={USER}"))
                     .header("Authorization", format!("Token {TOKEN}"))
                     .header("Content-Type", "application/json")
                     .body(
@@ -715,7 +798,7 @@ impl Harness {
             )
             .await?;
             if response.contains(test_id) {
-                fs::write(self.dir.join(format!("{test_id}.csv")), &response)?;
+                fs::write(self.dir.join(format!("{test_id}.{suffix}")), &response)?;
                 return Ok(response);
             }
             ensure!(
@@ -779,7 +862,7 @@ impl Harness {
     /// Returns an error on I/O, corruption or excessive evidence.
     pub fn journal_records(&self, journal: &str) -> Result<Vec<WalEvent>> {
         ensure!(
-            matches!(journal, "wal" | "quarantine"),
+            matches!(journal, HISTORY_JOURNAL | MIRROR_JOURNAL | "quarantine"),
             "unknown test journal"
         );
         let dir = self.dir.join(journal);
@@ -1120,6 +1203,36 @@ impl Harness {
         Ok(())
     }
 
+    /// Configures the sensor routes to write to the second isolated Influx instance.
+    pub fn enable_mirror(&mut self) -> Result<()> {
+        let port = service_port(&self.project, "influxdb-mirror", "8086")?;
+        self.mirror_url = Some(format!("http://127.0.0.1:{port}"));
+        let path = sensor_family(&self.dir);
+        let mut family = read_json(&path)?;
+        for binding in family["routes"]
+            .as_array_mut()
+            .context("sensor route bindings")?
+        {
+            binding["outputs"]
+                .as_array_mut()
+                .context("sensor outputs")?
+                .push(json!({"sink":"mirror", "target":USER}));
+        }
+        write_json(path, &family)
+    }
+
+    /// Pauses only the secondary database in the isolated integration project.
+    pub fn pause_mirror(&self) -> Result<()> {
+        compose(&self.project, &["pause", "influxdb-mirror"])?;
+        Ok(())
+    }
+
+    /// Resumes the same endpoint, preserving its port and volume.
+    pub fn resume_mirror(&self) -> Result<()> {
+        compose(&self.project, &["unpause", "influxdb-mirror"])?;
+        Ok(())
+    }
+
     /// Waits for a deterministic test-build barrier marker.
     ///
     /// # Errors
@@ -1151,7 +1264,7 @@ impl Harness {
     /// Returns an error on journal inspection failure.
     pub fn journal_evidence(&self) -> Result<String> {
         let mut evidence = String::new();
-        for journal in ["wal", "quarantine"] {
+        for journal in [HISTORY_JOURNAL, MIRROR_JOURNAL, "quarantine"] {
             let path = self.dir.join(journal);
             if !path.exists() {
                 continue;
@@ -1198,10 +1311,13 @@ impl Harness {
         log.take(DIAGNOSTIC_BYTES).read_to_end(&mut tail)?;
         fs::write(evidence.join("ingest-tail.log"), tail)?;
         fs::write(evidence.join("journals.txt"), self.journal_evidence()?)?;
-        for journal in ["wal", "quarantine"] {
+        for journal in [HISTORY_JOURNAL, MIRROR_JOURNAL, "quarantine"] {
             let cursor = self.dir.join(journal).join("commit.cursor");
             if cursor.is_file() {
-                fs::copy(cursor, evidence.join(format!("{journal}-commit.cursor")))?;
+                fs::copy(
+                    cursor,
+                    evidence.join(format!("{}-commit.cursor", journal.replace('/', "-"))),
+                )?;
             }
         }
         self.http
