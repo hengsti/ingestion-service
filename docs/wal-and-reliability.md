@@ -247,6 +247,7 @@ quarantine journal and are not sent to output forwarders. See
 Each output forwarder flushes its own batch when:
 
 - Batch length reaches `BATCH_SIZE`.
+- The 4 MiB batch charge is reached or the next record would exceed it.
 - `FLUSH_INTERVAL_MS` ticks with a non-empty batch.
 - The next record has a different saved sink target.
 - The WAL closes and a final partial batch remains.
@@ -267,8 +268,11 @@ Retry backoff:
 Cursor commit failures after a successful sink write are retried in-loop. The sink write is not repeated while the cursor commit is being retried.
 
 Only consecutive records with the same saved target share a batch within one output.
-Each forwarder retains at most `BATCH_SIZE` events plus one lookahead entry while flushing
-at a target boundary, and sends one HTTP request at a time. Alternating targets produce
+The batch charge includes framed records, the request body, and allocated event-vector
+capacity, including unused slots. One decoded lookahead entry is held separately while
+flushing, and allocator overhead is not a filesystem or process-memory quota.
+Each forwarder retains at most `BATCH_SIZE` events plus that lookahead and sends one HTTP
+request at a time. Alternating targets produce
 smaller batches and more requests. A failed target blocks later writes only in that output;
 other output forwarders continue independently.
 

@@ -23,12 +23,12 @@ const RETRY_BACKOFF_CAP_MS: u64 = 5_000;
 const RETRY_BACKOFF_START_CAP_MS: u64 = 1_000;
 const RETRY_OUTAGE_DURATION_METRIC: &str = "wal_forwarder_retry_outage_seconds";
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
-const MAX_RECORD_CHARGE: usize = 2
-    * crate::infrastructure::wal::codec::MAX_WAL_RECORD_PAYLOAD_BYTES
-    + 4
-    + std::mem::size_of::<WalEvent>()
-    + 1;
-const _: () = assert!(MAX_RECORD_CHARGE <= MAX_BATCH_BYTES);
+const _: () = assert!(
+    2 * crate::infrastructure::wal::codec::MAX_WAL_RECORD_PAYLOAD_BYTES
+        + 4
+        + 4 * std::mem::size_of::<WalEvent>()
+        < MAX_BATCH_BYTES
+);
 
 #[derive(Default)]
 struct PendingBatch {
@@ -44,8 +44,29 @@ impl PendingBatch {
             event.payload.len(),
             event.sink_target.as_deref(),
         )?;
-        // Include the owned event's metadata and its contribution to the HTTP body.
-        Ok(frame + std::mem::size_of::<WalEvent>() + event.payload.len() + 1)
+        // Include the event's contribution to the HTTP body.
+        Ok(frame + event.payload.len() + 1)
+    }
+
+    fn total_charge(&self) -> usize {
+        self.charged_bytes + self.events.capacity() * std::mem::size_of::<WalEvent>()
+    }
+
+    fn reserve_for(&mut self, charge: usize) -> bool {
+        let event_size = std::mem::size_of::<WalEvent>();
+        if self.events.is_empty() && self.total_charge() + charge > MAX_BATCH_BYTES {
+            self.events = Vec::new();
+        }
+        if self.events.len() == self.events.capacity() {
+            let additional = self.events.capacity().max(4);
+            if !self.events.is_empty()
+                && self.total_charge() + additional * event_size + charge > MAX_BATCH_BYTES
+            {
+                return false;
+            }
+            self.events.reserve_exact(additional);
+        }
+        self.total_charge() + charge <= MAX_BATCH_BYTES
     }
 
     fn push(&mut self, entry: WalEntry, charge: usize) {
@@ -151,11 +172,21 @@ pub async fn run_forwarder(
             }
         };
         let charge = PendingBatch::charge(&entry.event)?;
-        if batch.events.first().is_some_and(|first| {
-            first.sink_target != entry.event.sink_target
-                || batch.charged_bytes + charge > MAX_BATCH_BYTES
-        }) {
+        if batch
+            .events
+            .first()
+            .is_some_and(|first| first.sink_target != entry.event.sink_target)
+            || !batch.reserve_for(charge)
+        {
+            ensure!(
+                !batch.events.is_empty(),
+                "WAL record exceeds forwarder batch limit"
+            );
             flush(&sink, &mut batch, &mut sub, flush_interval_ms, &output).await?;
+            ensure!(
+                batch.reserve_for(charge),
+                "WAL record exceeds forwarder batch limit"
+            );
         }
         if batch.events.is_empty() {
             state.set_oldest_pending(entry.event.ts_ms);
@@ -165,7 +196,7 @@ pub async fn run_forwarder(
         batch.push(entry, charge);
         if (draining && caught_up)
             || batch.events.len() >= batch_size
-            || batch.charged_bytes == MAX_BATCH_BYTES
+            || batch.total_charge() == MAX_BATCH_BYTES
         {
             flush(&sink, &mut batch, &mut sub, flush_interval_ms, &output).await?;
         }
@@ -426,6 +457,126 @@ mod tests {
             batch.push(entry, charge);
         }
         batch
+    }
+
+    #[test]
+    fn test_pending_batch_accounts_for_allocated_event_capacity() -> Result<()> {
+        let event = sample_event(0);
+        let charge = PendingBatch::charge(&event)?;
+        let offset = WalOffset {
+            segment_id: 1,
+            byte_offset: 1,
+        };
+        let mut batch = PendingBatch {
+            events: Vec::with_capacity(1024),
+            ..PendingBatch::default()
+        };
+
+        batch.push(
+            WalEntry {
+                offset,
+                offset_after: offset,
+                event,
+            },
+            charge,
+        );
+
+        assert_eq!(
+            batch.total_charge(),
+            charge + batch.events.capacity() * std::mem::size_of::<WalEvent>()
+        );
+        let remaining = MAX_BATCH_BYTES - batch.total_charge();
+        assert!(batch.reserve_for(remaining));
+        assert!(!batch.reserve_for(remaining + 1));
+        Ok(())
+    }
+
+    #[test]
+    fn test_pending_batch_releases_excess_capacity_for_large_record() -> Result<()> {
+        let event = sample_event(0);
+        let charge = PendingBatch::charge(&event)?;
+        let offset = WalOffset {
+            segment_id: 1,
+            byte_offset: 1,
+        };
+        let mut batch = PendingBatch {
+            events: Vec::with_capacity(MAX_BATCH_BYTES / std::mem::size_of::<WalEvent>() - 1),
+            ..PendingBatch::default()
+        };
+        batch.push(
+            WalEntry {
+                offset,
+                offset_after: offset,
+                event,
+            },
+            charge,
+        );
+        batch.events.clear();
+        batch.charged_bytes = 0;
+        let retained_capacity = batch.events.capacity();
+        let large_record_charge = 2 * 1024 * 1024;
+
+        assert!(batch.reserve_for(large_record_charge));
+        assert!(batch.events.capacity() < retained_capacity);
+        assert!(batch.total_charge() + large_record_charge <= MAX_BATCH_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn test_pending_batch_accepts_maximum_wal_record() -> Result<()> {
+        let event = WalEvent {
+            sink_target: None,
+            topic: "t".into(),
+            ts_ms: 1,
+            payload: "x"
+                .repeat(crate::infrastructure::wal::codec::MAX_WAL_RECORD_PAYLOAD_BYTES - 25),
+        };
+        let charge = PendingBatch::charge(&event)?;
+        let mut batch = PendingBatch::default();
+
+        assert!(batch.reserve_for(charge));
+        assert!(batch.total_charge() + charge <= MAX_BATCH_BYTES);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_byte_limit_retry_preserves_cursor_and_lookahead_order() -> Result<()> {
+        let dir = tempdir()?;
+        let (wal, sub) = Wal::open(opts(dir.path())).await?;
+        let mock = Arc::new(
+            MockSink::new(vec![Resp::Retry, Resp::Ok, Resp::Ok]).with_cursor_dir(dir.path()),
+        );
+        let output = test_output(&wal, &sub);
+        let forwarder = tokio::spawn(run_test_forwarder(sub, mock.clone(), 100, 60_000, output));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut expected = Vec::new();
+        for index in 0..3 {
+            let mut event = sample_event(index);
+            event.payload = format!("{index}{}", "x".repeat(799_999));
+            expected.push(event.payload.clone());
+            assert!(wal.append_durable(event).await.is_ok());
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mock.call_count() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        drop(wal);
+
+        tokio::time::timeout(Duration::from_secs(10), forwarder).await???;
+
+        let batches = mock.batches.lock().unwrap();
+        assert_eq!(batches.len(), 3);
+        assert!(batches[0] == expected[..2]);
+        assert!(batches[1] == expected[..2]);
+        assert!(batches[2] == expected[2..]);
+        let cursors = mock.cursor_snapshots.lock().unwrap();
+        assert_eq!(cursors[0], None);
+        assert_eq!(cursors[1], None);
+        assert!(cursors[2].is_some());
+        assert!(read_cursor(dir.path())? > cursors[2]);
+        Ok(())
     }
 
     #[tokio::test]
