@@ -23,8 +23,8 @@ use super::{
 mod subscriptions;
 
 use crate::config::{Config, MqttSourceConfig};
-use crate::infrastructure::operations::Operations;
 use crate::infrastructure::router::RouteSet;
+use crate::infrastructure::{mqtt::connection_options, operations::Operations};
 use subscriptions::{filter_plan, BrokerIdentity, SubscriptionManifest};
 
 /// Delay between reconnect attempts after an event-loop poll error.
@@ -730,7 +730,7 @@ pub async fn build(
     manifest.validate_filters(&initial_plan.pending)?;
     manifest.initialize_if_missing().await?;
 
-    let mut mqttoptions = mqtt_options(mqtt_cfg);
+    let mut mqttoptions = mqtt_options(mqtt_cfg)?;
     mqttoptions.set_keep_alive(Duration::from_secs(30));
 
     let (client, eventloop) = AsyncClient::new(mqttoptions.clone(), mqtt_request_capacity());
@@ -770,16 +770,15 @@ pub async fn build(
     Ok((source, publisher))
 }
 
-fn mqtt_options(mqtt_cfg: &MqttSourceConfig) -> MqttOptions {
-    let connection = &mqtt_cfg.connection;
-    let mut options = MqttOptions::new(&mqtt_cfg.client_id, &connection.host, connection.port);
+fn mqtt_options(mqtt_cfg: &MqttSourceConfig) -> Result<MqttOptions> {
+    let mut options = connection_options(
+        &mqtt_cfg.connection,
+        &mqtt_cfg.client_id,
+        MAX_MQTT_PACKET_BYTES,
+    )?;
     options.set_clean_session(mqtt_cfg.clean_session);
-    options.set_max_packet_size(MAX_MQTT_PACKET_BYTES, MAX_MQTT_PACKET_BYTES);
     options.set_manual_acks(true);
-    if let (Some(username), Some(password)) = (&connection.username, &connection.password) {
-        options.set_credentials(username, password);
-    }
-    options
+    Ok(options)
 }
 
 fn mqtt_request_capacity() -> usize {
@@ -1217,10 +1216,12 @@ mod tests {
                 port: 1883,
                 username: None,
                 password: None,
+                tls_ca_path: None,
             },
             client_id: "test".to_owned(),
             clean_session: true,
-        });
+        })
+        .unwrap();
 
         assert_eq!(options.max_packet_size(), MAX_MQTT_PACKET_BYTES);
     }
@@ -1233,10 +1234,12 @@ mod tests {
                 port: 1883,
                 username: None,
                 password: None,
+                tls_ca_path: None,
             },
             client_id: "test".to_owned(),
             clean_session: false,
-        });
+        })
+        .unwrap();
 
         assert!(options.manual_acks());
     }

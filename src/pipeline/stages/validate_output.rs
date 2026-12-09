@@ -58,8 +58,9 @@ impl PipelineStage for ValidateOutputStage {
             for output in route.outputs() {
                 let index = output.sink_index();
                 let encoder = self.encoders.get(index).context("missing output encoder")?;
-                let bound = encoder.encoded_size_upper_bound(record);
+                let bound = encoder.encoded_size_upper_bound_for_output(record, output.target());
                 if encoder.validate(record).is_err()
+                    || encoder.validate_output(output.target(), bound).is_err()
                     || wal_record_frame_size_with_target(topic.len(), bound, Some(output.target()))
                         .is_err()
                 {
@@ -79,7 +80,9 @@ impl PipelineStage for ValidateOutputStage {
                 let index = output.sink_index();
                 let bound = bounds[index];
                 let mut payload = String::with_capacity(bound);
-                self.encoders[index].encode(record, &mut payload);
+                self.encoders[index]
+                    .encode_output(record, output.target(), &mut payload)
+                    .context("encoding prepared output")?;
                 if payload.len() > bound
                     || wal_record_frame_size_with_target(
                         topic.len(),
@@ -130,11 +133,6 @@ fn validate_record(
     if record.fields.is_empty() {
         bail!("telemetry record must contain at least one field");
     }
-    match (retained, record.fields.get("mqtt_retained")) {
-        (Some(expected), Some(TelemetryValue::Boolean(value))) if *value == expected => {}
-        (None, None) => {}
-        _ => bail!("reserved mqtt_retained field does not match intake metadata"),
-    }
     if record
         .tags
         .keys()
@@ -168,8 +166,7 @@ fn validate_record(
         }
     }
     if record.fields.keys().any(|key| {
-        key != "mqtt_retained"
-            && !route_config.fields.contains_key(key.as_str())
+        !route_config.fields.contains_key(key.as_str())
             && !route
                 .calculations()
                 .output_field_types()
@@ -215,7 +212,7 @@ mod tests {
         config::routes::RouteBundle,
         infrastructure::{
             router::{CompiledRoute, RouteSet},
-            sink::influx::InfluxEncoder,
+            sink::{influx::InfluxEncoder, mqtt::MqttJsonEncoder, Encoder},
             wal::codec::MAX_WAL_RECORD_PAYLOAD_BYTES,
         },
         model::messages::telemetry::{TelemetryRecord, TelemetryValue},
@@ -224,6 +221,36 @@ mod tests {
             stage::{PipelineStage, StageFlow},
         },
     };
+
+    struct TargetAwareEncoder;
+
+    impl Encoder for TargetAwareEncoder {
+        fn encoded_size_upper_bound(&self, _record: &TelemetryRecord) -> usize {
+            64
+        }
+
+        fn encoded_size_upper_bound_for_output(
+            &self,
+            _record: &TelemetryRecord,
+            target: &str,
+        ) -> usize {
+            target.len()
+        }
+
+        fn encode(&self, _record: &TelemetryRecord, _out: &mut String) -> Result<()> {
+            anyhow::bail!("target-aware encoding should be used")
+        }
+
+        fn encode_output(
+            &self,
+            _record: &TelemetryRecord,
+            target: &str,
+            out: &mut String,
+        ) -> Result<()> {
+            out.push_str(target);
+            Ok(())
+        }
+    }
 
     const TOPIC: &str = "home/device-1/sensor";
     const DRAFT_7: &str = "http://json-schema.org/draft-07/schema#";
@@ -261,6 +288,59 @@ mod tests {
 
         assert!(matches!(result, Ok(StageFlow::Stop)));
         assert!(ctx.should_quarantine());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_output_validation_rejects_mqtt_packet_overhead_before_preparation() -> Result<()>
+    {
+        let (_directory, routes, route, mut record) = test_case()?;
+        let encoder = MqttJsonEncoder;
+        let target = route.outputs()[0].target();
+        let payload_limit = 1024 * 1024 - (1 + 3 + 2 + target.len() + 2);
+        let initial_len = match record.fields.get("label").context("label field")? {
+            TelemetryValue::String(value) => value.len(),
+            _ => anyhow::bail!("expected string label"),
+        };
+        let base = encoder.encoded_size_upper_bound(&record);
+        let label_len = payload_limit
+            .checked_sub(base)
+            .and_then(|remaining| remaining.checked_add(initial_len))
+            .context("test payload does not fit the packet boundary")?;
+        record.fields.insert(
+            "label".to_owned(),
+            TelemetryValue::String("x".repeat(label_len + 1)),
+        );
+        let mut ctx = PipelineContext::new_with_metadata(TOPIC, Vec::<u8>::new(), 1, false);
+        ctx.set_route(routes.select(TOPIC).context("test route")?);
+        ctx.set_telemetry_record(record);
+        let stage = super::ValidateOutputStage::new(vec![Arc::new(MqttJsonEncoder)]);
+
+        let result = stage.run(&mut ctx).await;
+
+        assert!(matches!(result, Ok(StageFlow::Stop)));
+        assert!(ctx.should_quarantine());
+        assert!(ctx.take_prepared_outputs().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_output_validation_prepares_payload_for_the_saved_target() -> Result<()> {
+        let (_directory, routes, route, record) = test_case()?;
+        let target = route.outputs()[0].target().to_owned();
+        let mut ctx = PipelineContext::new_with_metadata(TOPIC, Vec::<u8>::new(), 1, false);
+        ctx.set_route(routes.select(TOPIC).context("test route")?);
+        ctx.set_telemetry_record(record);
+        let stage = super::ValidateOutputStage::new(vec![Arc::new(TargetAwareEncoder)]);
+
+        let result = stage.run(&mut ctx).await?;
+        let prepared = ctx.take_prepared_outputs()?;
+
+        assert_eq!(result, StageFlow::Continue);
+        assert_eq!(
+            prepared[0].as_ref().context("prepared output")?.payload,
+            target
+        );
         Ok(())
     }
 
@@ -332,7 +412,6 @@ mod tests {
             ]),
             fields: BTreeMap::from([
                 ("label".to_owned(), TelemetryValue::String("ok".to_owned())),
-                ("mqtt_retained".to_owned(), TelemetryValue::Boolean(false)),
                 (reading_key.to_owned(), TelemetryValue::Float(21.5)),
             ]),
             source_topic: TOPIC.to_owned(),
@@ -361,17 +440,12 @@ mod tests {
     fn test_telemetry_output_validation_rejects_reserved_metadata_collisions() -> Result<()> {
         let (_directory, _routes, route, mut record) = test_case()?;
 
-        record.fields.remove("mqtt_retained");
-        assert!(validate_record(&route, &record, TOPIC, false).is_err());
-
         record
             .fields
             .insert("mqtt_retained".to_owned(), TelemetryValue::Boolean(true));
         assert!(validate_record(&route, &record, TOPIC, false).is_err());
 
-        record
-            .fields
-            .insert("mqtt_retained".to_owned(), TelemetryValue::Boolean(false));
+        record.fields.remove("mqtt_retained");
         record.fields.insert(
             "room".to_owned(),
             TelemetryValue::String("duplicate".to_owned()),
@@ -468,7 +542,6 @@ mod tests {
                     "iaq_text".to_owned(),
                     TelemetryValue::String("Air quality is Good".to_owned()),
                 ),
-                ("mqtt_retained".to_owned(), TelemetryValue::Boolean(false)),
             ]),
             source_topic: TOPIC.to_owned(),
             retained: Some(false),

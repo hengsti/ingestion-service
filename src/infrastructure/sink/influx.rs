@@ -43,8 +43,9 @@ impl Encoder for InfluxEncoder {
         line_protocol_size_upper_bound(record)
     }
 
-    fn encode(&self, record: &TelemetryRecord, out: &mut String) {
+    fn encode(&self, record: &TelemetryRecord, out: &mut String) -> Result<()> {
         write_line_protocol(record, out);
+        Ok(())
     }
 }
 
@@ -287,7 +288,7 @@ mod tests {
         };
         let mut line = String::new();
 
-        InfluxEncoder.encode(&record, &mut line);
+        InfluxEncoder.encode(&record, &mut line).unwrap();
 
         assert_eq!(
             line,
@@ -313,7 +314,7 @@ mod tests {
         };
         let mut line = String::new();
 
-        InfluxEncoder.encode(&record, &mut line);
+        InfluxEncoder.encode(&record, &mut line).unwrap();
 
         assert_eq!(line, r#"weather bool=true,string="" 0"#);
     }
@@ -335,7 +336,7 @@ mod tests {
         };
         let mut line = "prefix|".to_owned();
 
-        InfluxEncoder.encode(&record, &mut line);
+        InfluxEncoder.encode(&record, &mut line).unwrap();
 
         assert_eq!(
             line,
@@ -359,7 +360,7 @@ mod tests {
         for timestamp in [i64::MIN, i64::MAX, -9_223_372_036_854, 0, 9_223_372_036_854] {
             record.timestamp_ms = timestamp;
             let mut out = "prefix".to_owned();
-            InfluxEncoder.encode(&record, &mut out);
+            InfluxEncoder.encode(&record, &mut out).unwrap();
             assert!(
                 out.len() - "prefix".len() <= InfluxEncoder.encoded_size_upper_bound(&record),
                 "encoded size exceeded its bound for timestamp {timestamp}"
@@ -381,7 +382,7 @@ mod tests {
             ),
         ]);
         let mut out = String::new();
-        InfluxEncoder.encode(&record, &mut out);
+        InfluxEncoder.encode(&record, &mut out).unwrap();
         assert!(out.len() <= InfluxEncoder.encoded_size_upper_bound(&record));
     }
 }

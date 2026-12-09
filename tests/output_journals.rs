@@ -3,7 +3,10 @@ use std::{env, fs, path::Path, process::Command, time::Duration};
 use anyhow::{Context, Result};
 use reqwest::Url;
 use smarthome_ingest::{
-    config::sinks::{NamedSink, SinkBackend},
+    config::{
+        sinks::{NamedSink, SinkBackend},
+        MqttConnectionConfig,
+    },
     infrastructure::{
         output::OutputJournals,
         wal::{cursor::read_cursor, segment::segment_path, types::WalEvent},
@@ -18,6 +21,23 @@ fn sink(id: &str, port: u16) -> NamedSink {
             url: Url::parse(&format!("http://localhost:{port}/")).unwrap(),
             org: "fixture".into(),
             token: String::from("fixture-token").into(),
+        },
+    }
+}
+
+fn mqtt_sink(id: &str, host: &str, client_id: &str) -> NamedSink {
+    NamedSink {
+        id: id.into(),
+        wal_max_bytes: 8 * 1024 * 1024,
+        backend: SinkBackend::Mqtt {
+            connection: MqttConnectionConfig {
+                host: host.into(),
+                port: 1883,
+                username: None,
+                password: None,
+                tls_ca_path: None,
+            },
+            client_id: client_id.into(),
         },
     }
 }
@@ -68,6 +88,7 @@ async fn journals_have_independent_budgets_cursors_and_replay() -> Result<()> {
         );
         wal.append_durable(sample()).await.unwrap();
     }
+
     let (_, reader) = &mut journals.outputs[0];
     let entry = tokio::time::timeout(Duration::from_secs(2), reader.next())
         .await??
@@ -85,6 +106,35 @@ async fn journals_have_independent_budgets_cursors_and_replay() -> Result<()> {
         .context("pending replay")?;
     assert_eq!(replay.event.payload, sample().payload);
     assert_eq!(replay.event.sink_target, sample().sink_target);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mqtt_replay_identity_tracks_broker_and_client_id() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    drop(
+        open(
+            dir.path(),
+            &[mqtt_sink("events", "broker.example", "output-events")],
+        )
+        .await?,
+    );
+
+    drop(
+        open(
+            dir.path(),
+            &[mqtt_sink("events", "BROKER.EXAMPLE", "output-events")],
+        )
+        .await?,
+    );
+    let changed = open(
+        dir.path(),
+        &[mqtt_sink("events", "broker.example", "different-client")],
+    )
+    .await
+    .err()
+    .context("changed MQTT client ID should reject replay")?;
+    assert!(format!("{changed:#}").contains("replay identity changed"));
     Ok(())
 }
 
@@ -171,7 +221,9 @@ async fn refusal_preserves_torn_bytes_and_cursor_then_drained_removal_is_safe() 
     fs::remove_file(cursor)?;
 
     let mut rotated = b;
-    let SinkBackend::Influx { token, .. } = &mut rotated.backend;
+    let SinkBackend::Influx { token, .. } = &mut rotated.backend else {
+        anyhow::bail!("expected Influx fixture sink");
+    };
     *token = String::from("rotated-fixture-token").into();
     drop(open(dir.path(), &[rotated]).await?);
     assert!(!root.join("a").exists());

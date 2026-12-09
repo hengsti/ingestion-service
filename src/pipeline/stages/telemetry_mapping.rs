@@ -102,7 +102,7 @@ pub fn map_payload(
 
     let mut tags = BTreeMap::new();
     for (key, value) in &route.tags {
-        if matches!(key.as_str(), "device_id" | "mqtt_retained") {
+        if key == "device_id" {
             bail!("tag '{key}' collides with a reserved telemetry tag");
         }
         let value = match value {
@@ -135,7 +135,7 @@ pub fn map_payload(
 
     let mut fields = BTreeMap::new();
     for (key, mapping) in &route.fields {
-        if matches!(key.as_str(), "device_id" | "mqtt_retained") {
+        if key == "device_id" {
             bail!("field '{key}' collides with reserved telemetry metadata");
         }
         if let Some(value) = map_field(mapping, payload, key, &mut remaining_bytes)? {
@@ -145,14 +145,6 @@ pub fn map_payload(
     if fields.is_empty() {
         bail!("route '{}' produced no mapped telemetry fields", route.id);
     }
-    if let Some(retained) = retained {
-        reserve_mapped_bytes(&mut remaining_bytes, "mqtt_retained".len() + 2)?;
-        fields.insert(
-            "mqtt_retained".to_owned(),
-            TelemetryValue::Boolean(retained),
-        );
-    }
-
     Ok(TelemetryRecord {
         route_id: route.id.clone(),
         device_id: device_id.to_owned(),
@@ -509,8 +501,7 @@ mod tests {
                 },
                 "fields": {
                     "temp_c": 21.75,
-                    "enabled": false,
-                    "mqtt_retained": true
+                    "enabled": false
                 },
                 "source_topic": "zigbee2mqtt/living_room/temperature",
                 "retained": true
@@ -549,7 +540,7 @@ mod tests {
 
         assert_eq!(record["fields"]["rssi"], json!(0));
         assert_eq!(record["fields"]["ssid"], json!(""));
-        assert_eq!(record["fields"]["mqtt_retained"], json!(false));
+        assert!(record["fields"].get("mqtt_retained").is_none());
         assert!(record["fields"].get("queued").is_none());
         Ok(())
     }
@@ -975,10 +966,8 @@ mod tests {
         });
         let fallback_record = map_payload(&route, &fallback_payload, topic, receive_ms, true)?;
         assert_eq!(fallback_record.timestamp_ms, receive_ms);
-        assert_eq!(
-            fallback_record.fields["mqtt_retained"],
-            TelemetryValue::Boolean(true)
-        );
+        assert!(!fallback_record.fields.contains_key("mqtt_retained"));
+        assert_eq!(fallback_record.retained, Some(true));
 
         let mismatch_payload = json!({
             "device_id": "other-device",

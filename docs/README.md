@@ -1,6 +1,6 @@
 # smarthome-ingest Documentation
 
-`smarthome-ingest` consumes smart-home telemetry from MQTT, validates and normalizes it, fans each record out to its configured named outputs, and forwards each output's pre-rendered payload from an independent WAL (InfluxDB v2 is the implemented backend). Deterministic invalid messages are durably quarantined before supplementary DLQ publication on the active input source. The latest sensor values are also exposed through HTTP and Server-Sent Events (SSE).
+`smarthome-ingest` consumes smart-home telemetry from MQTT, validates and normalizes it, fans each record out to its configured named outputs, and forwards each output's pre-rendered payload from an independent WAL. Implemented outputs are InfluxDB v2, MQTT, Redis Streams, Kafka, and IoTDB table REST. Deterministic invalid messages are durably quarantined before supplementary DLQ publication on the active input source. The latest sensor values are also exposed through HTTP and Server-Sent Events (SSE).
 
 This documentation follows the Diataxis model:
 
@@ -17,7 +17,7 @@ This documentation follows the Diataxis model:
 These docs are written for:
 
 - Rust developers maintaining the service.
-- Operators deploying the service next to MQTT, InfluxDB, Prometheus, or Telegraf.
+- Operators deploying the service next to MQTT, InfluxDB, Redis, Kafka, IoTDB, Prometheus, or Telegraf.
 - Firmware or integration developers publishing compatible MQTT payloads.
 
 ## Project Map
@@ -32,13 +32,13 @@ These docs are written for:
 | `src/infrastructure/router.rs` | Route bundle compilation, topic filters, schemas, mapping, and calculations |
 | `src/infrastructure/schema.rs` | JSON Schema loading and validation from the configured route bundle |
 | `src/infrastructure/cache/` | Latest sensor state cache and HTTP/SSE API |
-| `src/infrastructure/sink/` | `Sink`/`Encoder` traits, named InfluxDB outputs, and the line protocol point builder |
+| `src/infrastructure/sink/` | `Sink`/`Encoder` traits, named InfluxDB/MQTT/Redis/Kafka/IoTDB outputs, prepared wire formats, and the line protocol point builder |
 | `src/infrastructure/output.rs` | Named output journal ownership, replay identity, and output WAL startup |
 | `src/infrastructure/wal/` | Independent WAL writers, reader subscriptions, cursors, recovery, and forwarders |
 | `config/routes.json`, `config/routes/`, `config/schemas/`, `config/sinks.json` | Shipped v3 route manifest, route families, schemas, and named output configuration |
 | `config/examples/climate/` | Synthetic copyable route, schemas, and environment reference |
 | `config/examples/families/` | V3 manifest with shared mappings, multiple bindings, and explicit outputs |
-| `tests/` | Integration tests for pipeline, cache API, batching, and sink forwarding |
+| `tests/` | Integration tests for pipeline, cache API, batching, sink forwarding, and isolated output adapters |
 | `.github/workflows/` | CI and CD workflows |
 
 ## Runtime Flow
@@ -55,7 +55,7 @@ Input source (MQTT today)
   -> synced append to each independent output WAL
   -> metrics observation
   -> independently supervised WAL forwarders
-  -> named output instances (InfluxDB v2 today)
+  -> named output instances (InfluxDB v2, MQTT, Redis, Kafka, or IoTDB)
 ```
 
 Deterministic invalid input is durably quarantined before a supplementary DLQ publication.

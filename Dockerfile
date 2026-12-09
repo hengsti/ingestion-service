@@ -1,12 +1,20 @@
 FROM rust:1.87.0-bookworm AS build
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY config ./config
-RUN cargo build --release --locked
+ARG ENABLE_KAFKA=true
+RUN if [ "$ENABLE_KAFKA" = "true" ]; then \
+      cargo build --release --locked --features kafka; \
+    else \
+      cargo build --release --locked; \
+    fi
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y ca-certificates wget && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 wget \
+    && rm -rf /var/lib/apt/lists/* \
     && adduser --disabled-password --gecos '' appuser \
     && mkdir -p /data/wal /data/quarantine \
     && chown appuser:appuser /data/wal /data/quarantine

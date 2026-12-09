@@ -240,10 +240,10 @@ mod tests {
                 ("device_id".to_owned(), "esp32-1".to_owned()),
                 ("room".to_owned(), "living_room".to_owned()),
             ]),
-            fields: std::collections::BTreeMap::from([
-                ("mqtt_retained".to_owned(), TelemetryValue::Boolean(false)),
-                ("temp_c".to_owned(), TelemetryValue::Float(22.5)),
-            ]),
+            fields: std::collections::BTreeMap::from([(
+                "temp_c".to_owned(),
+                TelemetryValue::Float(22.5),
+            )]),
             source_topic: "smarthome/esp32-1/bme680".to_owned(),
             retained: Some(false),
         }
@@ -279,7 +279,9 @@ mod tests {
 
     fn expected_line_protocol() -> String {
         let mut out = String::new();
-        crate::infrastructure::sink::influx::InfluxEncoder.encode(&telemetry_record(), &mut out);
+        crate::infrastructure::sink::influx::InfluxEncoder
+            .encode(&telemetry_record(), &mut out)
+            .unwrap();
         out
     }
 

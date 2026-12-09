@@ -113,13 +113,14 @@ fn test_firmware_routes_sensor_output_schema_enforces_warmup_and_bounds() -> any
             "surface_temp_at_80rh_c": 13.36327,
             "dew_point_depression_c": 12.53514,
             "iaq_score": 85.0,
-            "iaq_text": "Good",
-            "mqtt_retained": false
+            "iaq_text": "Good"
         },
         "source_topic": "smarthome/test-sensor/bme680",
         "retained": false
     });
 
+    schema.validate(&record)?;
+    record.as_object_mut().unwrap().remove("retained");
     schema.validate(&record)?;
     for field in [
         "absolute_humidity_g_m3",
@@ -186,8 +187,7 @@ fn test_firmware_routes_status_output_schema_requires_nonempty_ip_and_valid_time
             "rssi": -65,
             "uptime": 0,
             "free_mem": 0,
-            "ssid": "",
-            "mqtt_retained": false
+            "ssid": ""
         },
         "source_topic": "smarthome/test-sensor/status",
         "retained": false

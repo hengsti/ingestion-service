@@ -8,6 +8,60 @@ configured route. Route selection does not infer a message type from a topic suf
 publisher. Every route binding explicitly names its output sink and target. Schema and
 schema-resource paths are relative to the bundle file.
 
+## Streaming output event
+
+MQTT and Redis outputs use the version 1 canonical JSON event. It preserves the configured route and
+device identities, measurement, event timestamp, sorted tags, typed scalar fields, and
+logical source topic. MQTT receive metadata is included only when the source supplied it:
+currently `source_metadata.retained` is present for MQTT input and omitted when absent.
+The output target is saved separately and is not substituted for `source_topic`. MQTT sends
+the event to its saved topic; Redis appends it to the saved Stream key.
+
+Scalar types are explicit (`float`, `integer`, `unsigned`, `boolean`, or `string`) so signed
+and unsigned integers remain distinct and are never converted through floating point. A
+compact example:
+
+```json
+{
+  "version": 1,
+  "route_id": "firmware-sensor",
+  "device_id": "sensor-1",
+  "measurement": "bme680",
+  "timestamp_ms": 1700000000000,
+  "tags": {"device_id": "sensor-1"},
+  "fields": {
+    "temp_c": {"type": "float", "value": 22.5},
+    "sample_count": {"type": "unsigned", "value": 18446744073709551615}
+  },
+  "source_topic": "smarthome/sensor-1/bme680",
+  "source_metadata": {"retained": false}
+}
+```
+
+The encoded topic and payload are stored in the output WAL before delivery. The MQTT adapter
+publishes each saved target/payload at QoS 1 with `retain=false`, in bounded windows of up to
+16 records, and advances only after every broker PUBACK. A full PUBLISH packet, including
+topic and QoS 1 protocol overhead, may not exceed 1 MiB. Broker PUBACK is not proof of
+downstream processing; a crash before WAL cursor commit can replay a publication.
+
+Redis stores the saved JSON event as the `payload` field of an XADD entry under the saved
+Stream key. It uses bounded pipelines and advances the WAL cursor only after every command
+reply succeeds. Redis server persistence is configured separately from this service.
+
+Kafka saves a versioned envelope containing the concrete topic, device-ID key, and canonical
+JSON value before the WAL append. The adapter publishes those frozen fields and waits for
+delivery reports. Producer idempotence does not prevent duplicates after a service crash
+between broker acceptance and WAL cursor commit.
+
+## IoTDB output rows
+
+IoTDB output stores a validated, versioned typed-row representation in the WAL. It freezes
+the event timestamp and sorted tag/field names, categories, types, and values before append;
+the adapter does not reconstruct the row from a later route configuration. Compatible rows
+for the same saved table are grouped into bounded table-model `insertTablet` requests. The
+database and table schema must already exist and match the configured output's STRING tags
+and field types. A successful response may be replayed after a crash before cursor commit.
+
 ## Bundle files
 
 The shipped v3 manifest lists active files under [`config/routes/`](../config/routes/).
@@ -210,7 +264,7 @@ For each subscribed message, the service:
 2. Validates the raw JSON against that route's schema.
 3. Maps configured JSON pointers into typed tags and fields, applies configured defaults,
    and runs the route's named calculations.
-4. Adds the reserved `device_id` tag and `mqtt_retained` boolean field, validates the
+4. Adds the reserved `device_id` tag, preserves source metadata when present, validates the
    normalized record against its output schema and every selected output's constraints,
    then encodes the output payloads.
 5. Appends each payload and its explicit target to that output's independent WAL. The input
@@ -317,7 +371,7 @@ rather than assuming every deployment used that default.
 
 The firmware routes preserve the `bme680` and `device_status` measurement names and
 existing tag/field names and types. Documented additions/deltas are the reserved
-`device_id` tag and `mqtt_retained` field on every route, `altitude_m` on `bme680`,
+`device_id` tag on every route, `altitude_m` on `bme680`,
 `time_iso` as a string field on both firmware measurements, present optional booleans
 (including `replayed: false`), and the frozen receive time when `time_valid` is false.
 A valid payload timestamp of zero is rejected rather than replaced with server time.
@@ -348,7 +402,15 @@ tags and fields, and the record's validated epoch-millisecond timestamp using
 `precision=ms`. Values retain their configured types: floats, signed integers (`i`),
 unsigned integers (`u`), booleans, and quoted strings. Optional unmapped values are not
 fabricated. Existing Influx series and field names are preserved by the shipped route
-bundle; the `device_id` tag and `mqtt_retained` field are emitted for every route.
+bundle; the `device_id` tag is emitted for every route. The former automatic
+`mqtt_retained` field is no longer emitted; pending WAL records retain their encoded bytes.
+
+The shared version 1 JSON encoder used by the MQTT output serializes the canonical record
+directly. Its envelope contains `version`, `route_id`,
+`device_id`, `measurement`, `timestamp_ms`, sorted `tags`, sorted `fields` and
+`source_topic`. Each field is an object with `type` (`float`, `integer`, `unsigned`,
+`boolean`, or `string`) and `value`; integers remain exact JSON integers.
+`source_metadata` is omitted when unavailable and otherwise contains `retained`.
 
 Output validation rejects fields or tags that do not match the route, invalid timestamps,
 non-finite numbers, unsupported control characters, and an encoder size bound that exceeds

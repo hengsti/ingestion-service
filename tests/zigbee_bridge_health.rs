@@ -40,7 +40,7 @@ async fn bridge_health_persists_typed_metrics_with_publisher_time_without_cachin
             "device_0x54ef44100171342e_messages_per_sec=0.0012,",
             "device_0x54ef44100171342e_network_address_changes=0i,",
             "mqtt_connected=true,mqtt_published=4340i,mqtt_queued=0i,mqtt_received=13i,",
-            "mqtt_retained=true,os_load_15m=6.14,os_load_1m=1.99,os_load_5m=4.43,",
+            "os_load_15m=6.14,os_load_1m=1.99,os_load_5m=4.43,",
             "os_memory_perc=48.5224,os_memory_used_mib=3794.32,",
             "process_memory_perc=1.6423,process_memory_rss_mib=128.43,",
             "process_uptime_sec=1039858i 1794382773699"

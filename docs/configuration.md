@@ -74,12 +74,11 @@ The runtime requires a version 3 route manifest and a version 1 sinks file. Both
 and compiled together at startup and by `--check-config`.
 
 The sinks file selected by `INGEST_SINKS_FILE` declares one to four instances, including
-instances retained to drain existing output. Each entry supplies `id`, `type` (currently
-`influx`), its HTTP(S) `url`, `org`, `token_env`, and `wal_max_bytes`. Give each instance
-a unique lowercase ID matching `[a-z][a-z0-9_-]{0,63}`. The per-sink byte budget must
-cover the configured segment size and journal headroom. Keep credentials out of JSON and
-URLs. `token_env` names a variable that the candidate process must receive with a nonempty
-token.
+instances retained to drain existing output. Each entry supplies an `id`, backend-specific
+settings, and `wal_max_bytes`. Give each instance a unique lowercase ID matching
+`[a-z][a-z0-9_-]{0,63}`. The per-sink byte budget must cover the configured segment size and
+journal headroom. Keep credentials out of JSON; credential fields name environment variables
+that the candidate process must receive.
 
 Example:
 
@@ -99,7 +98,95 @@ Example:
 }
 ```
 
-For a host preflight, export each referenced token variable into the candidate's process
+Influx entries require `url`, `org`, and `token_env`. MQTT entries require `host`, `port`,
+and a stable, output-specific `client_id`; optional `username_env` and `password_env` must
+be supplied together. Redis entries require a credential-free `redis://` or `rediss://` URL;
+optional ACL username and password environment-variable names must be supplied together.
+The route target is the Redis Stream key. Kafka entries require `bootstrap_servers`,
+`client_id`, and `security_protocol`; the route target is a concrete topic. IoTDB entries
+require an HTTP(S) base `url` and an existing table-model `database`; the route target is a
+table name. MQTT, IoTDB, and Kafka credentials, when used, are supplied by paired environment
+variables. MQTT credentials automatically enable verified TLS; private broker CAs can be
+configured with `MQTT_TLS_CA_PATH` for the source or `tls_ca_path` for an MQTT output.
+Credentialed IoTDB connections require HTTPS; a private PEM IoTDB CA can be supplied with
+`tls_ca_path`. Kafka TLS can also use `tls_ca_path`. For example:
+
+```json
+{
+  "id": "events",
+  "type": "mqtt",
+  "host": "mqtt.example.net",
+  "port": 8883,
+  "client_id": "smarthome-events-output",
+  "username_env": "MQTT_EVENTS_USERNAME",
+  "password_env": "MQTT_EVENTS_PASSWORD",
+  "tls_ca_path": "/etc/ssl/certs/mqtt-ca.pem",
+  "wal_max_bytes": 268435456
+}
+```
+
+Redis example:
+
+```json
+{
+  "id": "events",
+  "type": "redis",
+  "url": "rediss://redis.example.net:6379/0",
+  "username_env": "REDIS_EVENTS_USERNAME",
+  "password_env": "REDIS_EVENTS_PASSWORD",
+  "wal_max_bytes": 268435456
+}
+```
+
+Kafka and IoTDB examples:
+
+```json
+[
+  {
+    "id": "kafka-events",
+    "type": "kafka",
+    "bootstrap_servers": "kafka-1.example.net:9092,kafka-2.example.net:9092",
+    "client_id": "smarthome-ingest-events",
+    "security_protocol": "sasl_ssl",
+    "sasl_mechanism": "scram-sha-512",
+    "username_env": "KAFKA_EVENTS_USERNAME",
+    "password_env": "KAFKA_EVENTS_PASSWORD",
+    "tls_ca_path": "/etc/ssl/certs/kafka-ca.pem",
+    "wal_max_bytes": 268435456
+  },
+  {
+    "id": "iotdb-history",
+    "type": "iotdb",
+    "url": "https://iotdb.example.net:18080",
+    "database": "smarthome",
+    "username_env": "IOTDB_USERNAME",
+    "password_env": "IOTDB_PASSWORD",
+    "tls_ca_path": "/etc/ssl/certs/iotdb-ca.pem",
+    "wal_max_bytes": 268435456
+  }
+]
+```
+
+Kafka output is feature-gated: build the binary with `--features kafka` (the Docker image
+includes it by default). Build a minimal image without Kafka using
+`docker build --build-arg ENABLE_KAFKA=false`. Kafka supports `plaintext`, `ssl`, `sasl_plaintext`, and
+`sasl_ssl`; SASL protocols require `sasl_mechanism` and both credential variables. Supported
+mechanisms are `plain`, `scram-sha-256`, and `scram-sha-512`. `tls_ca_path` is valid only for
+TLS protocols. A binary without the Kafka feature rejects Kafka sink configuration at startup.
+The Kafka encoder saves the target topic, device-ID key, and canonical JSON value before WAL
+append; the sink waits for broker delivery reports. A crash before cursor commit can still
+replay a delivered message.
+
+Redis appends the saved canonical JSON event to the configured Stream target. Successful
+`XADD` replies permit WAL cursor advancement, but Redis persistence and replication settings
+remain operator responsibilities. IoTDB targets an existing table in the configured
+table-model database; create its schema before routing data. Tag columns must be STRING,
+and field columns must match the prepared value types. The adapter sends bounded tablet
+requests and retains the WAL batch on errors. As with other outputs, a successful server
+response followed by a crash before cursor commit can cause replay; these adapters do not
+provide exactly-once delivery.
+
+For a host preflight, export each referenced credential variable into the candidate's process
 environment. For Compose, provide those variables using the required
 `INGEST_SINK_ENV_FILE` or explicit service environment entries. The project `.env` supplies
 Compose interpolation values; secret values must also be explicitly injected into the
@@ -119,6 +206,7 @@ the publish destination for rejected messages; it is not a subscription.
 | `MQTT_CLEAN_SESSION` | No | `false` | Boolean. `true` is rejected; durable intake requires a persistent session so the broker can queue QoS 1 messages while ingest is offline |
 | `MQTT_USERNAME` | No | None | Optional MQTT username |
 | `MQTT_PASSWORD` | No | None | Optional MQTT password |
+| `MQTT_TLS_CA_PATH` | No | None | Optional PEM CA certificate for MQTT TLS; credentials enable TLS automatically |
 | `MQTT_TOPIC_DLQ` | Yes at runtime | None | DLQ publish topic |
 
 The MQTT client enforces a fixed 128 KiB maximum wire-packet size, including packet headers,
@@ -127,6 +215,22 @@ messages between these limits can be received and durably quarantined as oversiz
 above the MQTT wire limit are outside the local quarantine guarantee. Rejection reasons are
 bounded to 4,096 UTF-8 bytes; quarantine journal capacity is separately bounded by
 `QUARANTINE_MAX_BYTES`.
+
+MQTT sink clients are independent from source/DLQ clients and from other named outputs. They
+use a persistent session and must have client IDs distinct from every other configured MQTT
+client on the same host/port. A route's MQTT output target is a concrete topic name (no `+`
+or `#`), and the complete QoS 1 PUBLISH packet—including topic, packet identifier, fixed
+header and encoded JSON payload—must fit within the output-specific 1 MiB limit before any
+WAL fan-out occurs. Output uses `retain=false`. It submits up to 16 WAL records in order and
+waits for every broker PUBACK before the forwarder commits the batch. A timeout retains that
+single attempt and does not enqueue a duplicate while its packet IDs remain outstanding.
+Broker PUBACK confirms receipt by the broker only; a crash before cursor commit can replay it.
+
+Preflight rejects direct output-to-input-filter or output-to-DLQ loops when both roles use
+the same configured MQTT host and port, and rejects same-broker client-ID collisions. Topic
+names may be identical on different configured brokers. Host aliases and external broker
+bridges are not discovered, so operators must still avoid loops across aliases or bridged
+brokers.
 
 With `MQTT_CLEAN_SESSION=false`, a client id must be used by only one ingest instance at a time. A second instance with the same id takes over the session from the first.
 
@@ -273,6 +377,7 @@ are ignored by the cache but continue through the pipeline.
 | `MQTT_HOST` | Yes | Broker hostname |
 | `MQTT_PORT` | Yes | Broker port |
 | `MQTT_USERNAME` / `MQTT_PASSWORD` | No | Passed to the container only when set |
+| `MQTT_TLS_CA_PATH` | No | Passed to the container only when set; mount the CA file at this container path |
 | `QUARANTINE_MAX_BYTES` | Yes | Quarantine journal byte limit; each output has its own `wal_max_bytes` in the sinks file |
 | `RUST_LOG` | Yes | Log filter, e.g. `info` |
 

@@ -20,9 +20,9 @@ to verify behavior; older explanatory docs can drift.
 
 A Rust 2021 service that ingests smart-home telemetry from MQTT, validates and maps it
 through a configured route, durably fans output to independent named WALs, and forwards
-batches to named sinks. InfluxDB v2 is the only implemented sink backend. Axum serves
-latest cached device state over HTTP/SSE; Prometheus metrics and JSON tracing expose
-operation.
+batches to named sinks. Implemented outputs are InfluxDB v2, MQTT, Redis Streams, Kafka
+(feature-gated), and IoTDB table REST. Axum serves latest cached device state over HTTP/SSE;
+Prometheus metrics and JSON tracing expose operation.
 Broker/database administration, device firmware, and dashboards are outside this repo.
 
 | Area | Start here |
@@ -33,7 +33,7 @@ Broker/database administration, device firmware, and dashboards are outside this
 | Named output config, journal ownership, output adapters | `src\config\sinks.rs`, `src\infrastructure\output.rs`, `src\infrastructure\sink` |
 | Stage interface, context, runner, implementations | `src\pipeline\stage.rs`, `src\pipeline\context.rs`, `src\pipeline\runner.rs`, `src\pipeline\stages` |
 | Telemetry types, topic matching, calculations, routing, schemas | `src\model`, `src\calculations.rs`, `src\infrastructure\router.rs`, `src\infrastructure\schema.rs`, `config` |
-| Encoding, sink errors, InfluxDB line protocol | `src\infrastructure\sink\mod.rs`, `src\infrastructure\sink\influx.rs`, `src\infrastructure\sink\point.rs` |
+| Encoding, output adapters, sink errors, InfluxDB line protocol | `src\infrastructure\sink\mod.rs`, `src\infrastructure\sink\json.rs`, `src\infrastructure\sink\influx.rs`, `src\infrastructure\sink\mqtt.rs`, `src\infrastructure\sink\redis.rs`, `src\infrastructure\sink\kafka.rs`, `src\infrastructure\sink\iotdb.rs`, `src\infrastructure\sink\point.rs` |
 | WAL append, writer thread, recovery, cursor, forwarding | `src\infrastructure\wal` |
 | Latest-state cache, HTTP/SSE, metrics | `src\infrastructure\cache`, `src\infrastructure\prometheus.rs` |
 | Shared intake/storage/forwarder operational snapshots | `src\infrastructure\operations.rs` |
@@ -80,8 +80,8 @@ dispatch does not guarantee per-device processing order across workers.
   state errors with `?`. Do not bypass validation or silently synthesize missing values.
 - **Transport boundaries stay paired:** source construction pairs `Source` and
   `DlqPublisher`; each named output pairs its `Encoder`, `Sink`, independent WAL, and
-  forwarder. Keep concrete MQTT/InfluxDB dependencies out of generic pipeline and WAL
-  code. `Encoder::encode` remains synchronous and performs no I/O.
+  forwarder. Keep concrete backend dependencies out of generic pipeline and WAL code.
+  `Encoder::encode` remains synchronous and performs no I/O.
 - **WAL acknowledgement is a sync boundary:** `PersistStage` must await
   `Wal::append_durable`, not substitute `try_append`. The writer flushes and syncs
   the record before publishing its head or resolving its receipt; new segment and

@@ -6,6 +6,7 @@ license = "MIT OR Apache-2.0"
 
 [features]
 integration-test-hooks = []
+kafka = ["dep:futures-util", "dep:rdkafka"]
 
 [dependencies]
 anyhow = "1.0.102"
@@ -27,6 +28,9 @@ secrecy = { version = "0.8", features = ["alloc"] }
 urlencoding = "2"
 bincode = "1.3"
 fs4 = "1.1.0"
+redis = { version = "=1.0.0", default-features = false, features = ["connection-manager", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+futures-util = { version = "0.3", optional = true }
+rdkafka = { version = "=0.40.0", default-features = false, features = ["libz", "ssl", "tokio"], optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

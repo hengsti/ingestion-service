@@ -1,4 +1,5 @@
 pub mod cache;
+pub(crate) mod mqtt;
 pub mod operations;
 pub mod output;
 pub mod prometheus;

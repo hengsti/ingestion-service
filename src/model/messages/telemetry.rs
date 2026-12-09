@@ -39,7 +39,7 @@ pub struct TelemetryRecord {
     pub timestamp_ms: i64,
     /// Explicit string-valued tags, including the reserved device identity tag.
     pub tags: BTreeMap<String, String>,
-    /// Explicit typed fields, including a retained flag when supplied by the source.
+    /// Explicit typed fields.
     pub fields: BTreeMap<String, TelemetryValue>,
     /// Concrete topic name that supplied the payload.
     pub source_topic: String,

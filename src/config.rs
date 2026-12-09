@@ -4,6 +4,7 @@ pub mod routes;
 pub mod sinks;
 
 use anyhow::{bail, Context, Result};
+use secrecy::SecretString;
 use std::env;
 use std::fmt;
 use std::path::PathBuf;
@@ -36,8 +37,9 @@ impl InputSourceKind {
 pub struct MqttConnectionConfig {
     pub host: String,
     pub port: u16,
-    pub username: Option<String>,
-    pub password: Option<String>,
+    pub username: Option<SecretString>,
+    pub password: Option<SecretString>,
+    pub tls_ca_path: Option<PathBuf>,
 }
 
 impl fmt::Debug for MqttConnectionConfig {
@@ -46,6 +48,7 @@ impl fmt::Debug for MqttConnectionConfig {
         f.debug_struct("MqttConnectionConfig")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("tls_ca_path", &self.tls_ca_path)
             .finish()
     }
 }
@@ -56,6 +59,92 @@ pub struct MqttSourceConfig {
     pub connection: MqttConnectionConfig,
     pub client_id: String,
     pub clean_session: bool,
+}
+
+/// Kafka authentication and bootstrap settings shared by Kafka protocol roles.
+#[cfg_attr(not(feature = "kafka"), allow(dead_code))]
+#[derive(Clone)]
+pub struct KafkaConnectionConfig {
+    /// Comma-separated broker host and port list.
+    pub bootstrap_servers: String,
+    /// Kafka transport and authentication protocol.
+    pub security_protocol: KafkaSecurityProtocol,
+    /// SASL mechanism required by SASL security protocols.
+    pub sasl_mechanism: Option<KafkaSaslMechanism>,
+    /// SASL username, when configured.
+    pub username: Option<SecretString>,
+    /// SASL password, when configured.
+    pub password: Option<SecretString>,
+    /// Optional CA certificate file for TLS broker verification.
+    pub tls_ca_path: Option<PathBuf>,
+}
+
+impl fmt::Debug for KafkaConnectionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KafkaConnectionConfig")
+            .field("bootstrap_servers", &self.bootstrap_servers)
+            .field("security_protocol", &self.security_protocol)
+            .field("sasl_mechanism", &self.sasl_mechanism)
+            .field("tls_ca_path", &self.tls_ca_path)
+            .finish()
+    }
+}
+
+/// Supported Kafka transport and authentication protocols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KafkaSecurityProtocol {
+    /// Unencrypted, unauthenticated Kafka transport.
+    Plaintext,
+    /// TLS-authenticated Kafka transport.
+    Ssl,
+    /// SASL authentication without TLS.
+    SaslPlaintext,
+    /// SASL authentication over TLS.
+    SaslSsl,
+}
+
+impl KafkaSecurityProtocol {
+    /// Returns the librdkafka protocol name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plaintext => "plaintext",
+            Self::Ssl => "ssl",
+            Self::SaslPlaintext => "sasl_plaintext",
+            Self::SaslSsl => "sasl_ssl",
+        }
+    }
+
+    /// Returns whether this protocol uses TLS.
+    pub fn uses_tls(self) -> bool {
+        matches!(self, Self::Ssl | Self::SaslSsl)
+    }
+
+    /// Returns whether this protocol uses SASL.
+    pub fn uses_sasl(self) -> bool {
+        matches!(self, Self::SaslPlaintext | Self::SaslSsl)
+    }
+}
+
+/// Supported Kafka SASL mechanisms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KafkaSaslMechanism {
+    /// SASL PLAIN.
+    Plain,
+    /// SASL SCRAM-SHA-256.
+    ScramSha256,
+    /// SASL SCRAM-SHA-512.
+    ScramSha512,
+}
+
+impl KafkaSaslMechanism {
+    /// Returns the librdkafka SASL mechanism name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "PLAIN",
+            Self::ScramSha256 => "SCRAM-SHA-256",
+            Self::ScramSha512 => "SCRAM-SHA-512",
+        }
+    }
 }
 
 /// Runtime configuration loaded from environment variables.
@@ -141,8 +230,11 @@ impl Config {
                     .parse::<u16>()
                     .context("MQTT_PORT must be a u16")?;
 
-                let username = env_var("MQTT_USERNAME");
-                let password = env_var("MQTT_PASSWORD");
+                let (username, password) =
+                    mqtt_credentials(env_var("MQTT_USERNAME"), env_var("MQTT_PASSWORD"))?;
+                let tls_ca_path = env_var("MQTT_TLS_CA_PATH")
+                    .filter(|path| !path.trim().is_empty())
+                    .map(PathBuf::from);
 
                 let client_id = env_var("MQTT_CLIENT_ID")
                     .context("MQTT_CLIENT_ID must be set when INPUT_SOURCE=mqtt")?;
@@ -157,6 +249,7 @@ impl Config {
                             port,
                             username,
                             password,
+                            tls_ca_path,
                         },
                         client_id,
                         clean_session,
@@ -255,11 +348,12 @@ impl Config {
     /// Returns an error for invalid configuration or an obsolete global token setting.
     pub fn compile_outputs(&self) -> Result<(Vec<sinks::NamedSink>, RouteSet)> {
         let mut uses_previous_token_name = false;
-        let compiled = sinks::preflight(
+        let compiled = sinks::preflight_with_source(
             &self.sinks_file,
             &self.routes_file,
             self.wal_segment_bytes,
             &self.dlq_topic,
+            self.mqtt.as_ref(),
             |name| {
                 uses_previous_token_name |= name == "INFLUX_TOKEN"
                     || (cfg!(windows) && name.eq_ignore_ascii_case("INFLUX_TOKEN"));
@@ -350,6 +444,17 @@ fn mqtt_session(clean_session: Option<String>, client_id: String) -> Result<(boo
     Ok((clean_session, client_id))
 }
 
+fn mqtt_credentials(
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<(Option<SecretString>, Option<SecretString>)> {
+    match (username, password) {
+        (None, None) => Ok((None, None)),
+        (Some(username), Some(password)) => Ok((Some(username.into()), Some(password.into()))),
+        _ => bail!("MQTT_USERNAME and MQTT_PASSWORD must be configured together"),
+    }
+}
+
 fn parse_input_queue_capacity(value: Option<String>) -> Result<usize> {
     let capacity = match value {
         Some(value) => value
@@ -432,6 +537,12 @@ mod tests {
         let result = mqtt_session(Some("nope".to_string()), "ingest".to_string());
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn mqtt_credentials_reject_partial_authentication() {
+        assert!(mqtt_credentials(Some("user".to_owned()), None).is_err());
+        assert!(mqtt_credentials(None, Some("password".to_owned())).is_err());
     }
 
     #[test]

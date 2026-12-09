@@ -78,7 +78,6 @@ mod tests {
     use crate::{
         config::routes,
         infrastructure::router::RouteSet,
-        model::messages::telemetry::TelemetryValue,
         pipeline::{stage::StageFlow, stages::telemetry_mapping::TelemetryMappingStage},
     };
 
@@ -143,10 +142,8 @@ mod tests {
 
         let record = ctx.telemetry_record()?;
         assert_eq!(record.timestamp_ms, received_at_ms);
-        assert_eq!(
-            record.fields.get("mqtt_retained"),
-            Some(&TelemetryValue::Boolean(true))
-        );
+        assert!(!record.fields.contains_key("mqtt_retained"));
+        assert_eq!(record.retained, Some(true));
         assert!(record.fields.contains_key("dew_point_c"));
         Ok(())
     }

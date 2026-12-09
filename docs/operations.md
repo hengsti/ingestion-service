@@ -114,6 +114,9 @@ Build:
 docker build -t smarthome-ingest .
 ```
 
+The default image includes the Kafka feature. For a minimal image without Kafka, pass
+`--build-arg ENABLE_KAFKA=false`.
+
 Run:
 
 ```bash
@@ -224,18 +227,22 @@ The quarantine export command reports the unresolved record count without loggin
 
 For QoS 1, PUBACK follows a synced output-WAL or quarantine append; failure to admit or
 persist the input leaves it unacknowledged. This is local durable-intake eligibility, not
-proof that InfluxDB has accepted the point. Broker session expiry/queue limits and the
+proof that a configured sink has accepted the output. Broker session expiry/queue limits and the
 local WAL/quarantine budgets bound recovery. If those bounds are exceeded, or storage does
 not honor sync, the service cannot promise no loss. Replays can create duplicate writes.
 
-## Handle Sink Outage (InfluxDB today)
+## Handle Sink Outage
 
-For any sink failure, that sink's forwarder holds its current batch and does not advance its WAL cursor. Other outputs continue to drain independently. `InfluxSink` classifies network errors, timeouts, HTTP 5xx, `408`, and `429` as retryable; other 4xx failures remain pending and block later writes for that output until the cause is repaired. New events continue to accumulate within each output's WAL budget.
+For any sink failure, that sink's forwarder holds its current batch and does not advance its
+WAL cursor. Other outputs continue to drain independently. Retryable and permanent failures
+both retain the pending batch; a permanent error blocks later writes to that output until
+the cause is repaired. New events continue to accumulate within each output's WAL budget.
 
 Steps:
 
 1. Identify the affected `sink` using `ingest_output_state` and `ingest_output_oldest_pending_age_seconds`.
-2. Check that output's InfluxDB availability, token, organization, target bucket, and pending line-protocol data.
+2. Check the destination availability, credentials, configured target, and backend-specific
+   schema or payload constraints (for example, InfluxDB bucket/line protocol or IoTDB table columns).
 3. Watch its `ingest_output_wal_accounted_bytes` and `ingest_output_wal_capacity_bytes`, plus available disk space.
 4. After recovery, confirm its state returns to `healthy` and its pending age falls.
 5. Confirm `wal_forwarder_committed_total` increases.

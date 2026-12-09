@@ -94,6 +94,78 @@ jobs:
         if: failure() && steps.broker.outputs.available == 'true'
         run: docker compose -f ./tests/compose.integration.yaml -p "$INGEST_IT_PROJECT" down --remove-orphans
 
+  adapter-integration:
+    name: Isolated Redis, Kafka, and IoTDB integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      INGEST_ADAPTERS_PROJECT: ingest-adapters-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+
+      - name: Detect adapter integration harness
+        id: adapters
+        shell: bash
+        env:
+          VALIDATED_REVISION: ${{ inputs.revision }}
+        run: |
+          if [[ -f tests/compose.adapters.yaml && -f tests/adapters_integration.rs ]]; then
+            echo "available=true" >> "${GITHUB_OUTPUT}"
+          elif [[ -n "${VALIDATED_REVISION}" && "${VALIDATED_REVISION}" != "${GITHUB_SHA}" \
+            && ! -e tests/compose.adapters.yaml && ! -e tests/adapters_integration.rs ]]; then
+            echo "::notice::Historical revision predates the output-adapter integration harness."
+            echo "available=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::error::Output-adapter integration harness is incomplete or missing."
+            exit 1
+          fi
+
+      - name: Install Rust 1.87.0
+        if: steps.adapters.outputs.available == 'true'
+        uses: dtolnay/rust-toolchain@1.87.0
+
+      - name: Cache cargo
+        if: steps.adapters.outputs.available == 'true'
+        uses: Swatinem/rust-cache@v2.8.1
+
+      - name: Render isolated Compose stack
+        if: steps.adapters.outputs.available == 'true'
+        run: docker compose -f ./tests/compose.adapters.yaml -p "$INGEST_ADAPTERS_PROJECT" config --quiet
+
+      - name: Start adapter services
+        if: steps.adapters.outputs.available == 'true'
+        run: docker compose -f ./tests/compose.adapters.yaml -p "$INGEST_ADAPTERS_PROJECT" up -d --wait --wait-timeout 240
+
+      - name: Run real-container adapter tests
+        if: steps.adapters.outputs.available == 'true'
+        run: cargo test --all-features --locked --test adapters_integration -- --ignored --test-threads=1
+
+      - name: Collect bounded container logs
+        if: failure() && steps.adapters.outputs.available == 'true'
+        run: |
+          mkdir -p target/adapter-integration
+          docker compose -f ./tests/compose.adapters.yaml -p "$INGEST_ADAPTERS_PROJECT" logs --no-color --tail 100 \
+            | tail -c 65536 > target/adapter-integration/compose.log
+
+      - name: Preserve adapter integration evidence
+        if: always() && steps.adapters.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: adapter-integration-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/adapter-integration/
+          retention-days: 7
+
+      - name: Remove successful adapter stack
+        if: success() && steps.adapters.outputs.available == 'true'
+        run: docker compose -f ./tests/compose.adapters.yaml -p "$INGEST_ADAPTERS_PROJECT" down -v --remove-orphans
+
+      - name: Stop failed adapter stack without deleting its volumes
+        if: failure() && steps.adapters.outputs.available == 'true'
+        run: docker compose -f ./tests/compose.adapters.yaml -p "$INGEST_ADAPTERS_PROJECT" down --remove-orphans
+
   test:
     name: Test Rust project
     runs-on: ubuntu-latest
@@ -118,8 +190,47 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
+      - name: Build default feature set
+        run: cargo build --locked
+
+      - name: Test Kafka-disabled configuration
+        run: cargo test --locked --lib config::sinks::tests::sink_file_accepts_redis_kafka_and_iotdb_configs
+
       - name: Run tests
         run: cargo test --all-features --locked
+
+  arm64-container-build:
+    name: Linux ARM64 container (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: kafka
+            enable_kafka: "true"
+          - variant: minimal
+            enable_kafka: "false"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build ARM64 image
+        run: >-
+          docker buildx build
+          --platform linux/arm64
+          --build-arg ENABLE_KAFKA=${{ matrix.enable_kafka }}
+          --tag smarthome-ingest:${{ matrix.variant }}-arm64
+          --load
+          .
 
   compose:
     name: Validate compose.yaml

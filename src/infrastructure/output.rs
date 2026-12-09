@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::sinks::{valid_sink_id, validate_influx_url, NamedSink, SinkBackend, MAX_SINKS};
+use crate::config::sinks::{
+    valid_sink_id, validate_influx_url, validate_iotdb_url, validate_redis_url, NamedSink,
+    SinkBackend, MAX_SINKS,
+};
 use crate::infrastructure::wal::{
     capacity,
     cursor::read_cursor,
@@ -121,6 +124,33 @@ enum ReplayIdentity {
         payload_version: u32,
         precision: String,
     },
+    Mqtt {
+        host: String,
+        port: u16,
+        client_id: String,
+        payload_version: u32,
+        qos: u8,
+        retain: bool,
+    },
+    Redis {
+        endpoint: String,
+        payload_version: u32,
+        command: String,
+    },
+    Kafka {
+        bootstrap_servers: String,
+        security_protocol: String,
+        sasl_mechanism: Option<String>,
+        tls_ca_path: Option<String>,
+        payload_version: u32,
+        delivery_policy: String,
+    },
+    Iotdb {
+        endpoint: String,
+        database: String,
+        payload_version: u32,
+        api: String,
+    },
 }
 
 impl TryFrom<&SinkBackend> for ReplayIdentity {
@@ -135,6 +165,60 @@ impl TryFrom<&SinkBackend> for ReplayIdentity {
                     org: org.clone(),
                     payload_version: 1,
                     precision: "ms".to_owned(),
+                })
+            }
+            SinkBackend::Mqtt {
+                connection,
+                client_id,
+            } => Ok(Self::Mqtt {
+                host: connection.host.to_ascii_lowercase(),
+                port: connection.port,
+                client_id: client_id.clone(),
+                payload_version: 1,
+                qos: 1,
+                retain: false,
+            }),
+            SinkBackend::Redis { connection } => {
+                validate_redis_url(&connection.url)?;
+                Ok(Self::Redis {
+                    endpoint: connection.url.as_str().to_ascii_lowercase(),
+                    payload_version: 1,
+                    command: "XADD".to_owned(),
+                })
+            }
+            SinkBackend::Kafka { connection, .. } => {
+                crate::config::sinks::validate_kafka_bootstrap_servers(
+                    &connection.bootstrap_servers,
+                )?;
+                Ok(Self::Kafka {
+                    bootstrap_servers: connection.bootstrap_servers.to_ascii_lowercase(),
+                    security_protocol: connection.security_protocol.as_str().to_owned(),
+                    sasl_mechanism: connection
+                        .sasl_mechanism
+                        .map(|mechanism| mechanism.as_str().to_owned()),
+                    tls_ca_path: connection
+                        .tls_ca_path
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned()),
+                    payload_version: 1,
+                    delivery_policy: "acks-all-idempotent".to_owned(),
+                })
+            }
+            SinkBackend::Iotdb { connection } => {
+                validate_iotdb_url(
+                    &connection.url,
+                    connection.username.is_some() || connection.password.is_some(),
+                    connection.tls_ca_path.is_some(),
+                )?;
+                crate::config::routes::validate_iotdb_identifier(
+                    &connection.database,
+                    "IoTDB database",
+                )?;
+                Ok(Self::Iotdb {
+                    endpoint: connection.url.as_str().trim_end_matches('/').to_owned(),
+                    database: connection.database.clone(),
+                    payload_version: 1,
+                    api: "table-rest-v1".to_owned(),
                 })
             }
         }
