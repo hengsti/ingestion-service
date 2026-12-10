@@ -60,7 +60,9 @@ the event timestamp and sorted tag/field names, categories, types, and values be
 the adapter does not reconstruct the row from a later route configuration. Compatible rows
 for the same saved table are grouped into bounded table-model `insertTablet` requests. The
 database and table schema must already exist and match the configured output's STRING tags
-and field types. A successful response may be replayed after a crash before cursor commit.
+and field types. Table and column names are compared case-insensitively; duplicate columns
+and the reserved column `time` are rejected at startup. A successful response may be replayed
+after a crash before cursor commit.
 
 ## Bundle files
 

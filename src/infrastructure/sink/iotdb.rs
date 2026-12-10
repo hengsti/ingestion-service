@@ -24,15 +24,12 @@ impl Encoder for IotdbEncoder {
         if record.fields.is_empty() {
             bail!("IoTDB row must contain a field");
         }
+        let mut names = BTreeSet::new();
         for key in record.tags.keys().chain(record.fields.keys()) {
             validate_column(key)?;
-        }
-        if record
-            .fields
-            .keys()
-            .any(|key| record.tags.contains_key(key))
-        {
-            bail!("duplicate IoTDB column");
+            if !names.insert(key.to_ascii_lowercase()) {
+                bail!("duplicate IoTDB column");
+            }
         }
         if record.fields.values().any(
             |value| matches!(value, TelemetryValue::Unsigned(number) if *number > i64::MAX as u64),
@@ -105,11 +102,7 @@ const MAX_TABLET_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 
 fn validate_column(name: &str) -> Result<()> {
-    crate::config::routes::validate_iotdb_identifier(name, "IoTDB column")?;
-    if name.eq_ignore_ascii_case("time") {
-        bail!("IoTDB column name is reserved");
-    }
-    Ok(())
+    crate::config::routes::validate_iotdb_column(name)
 }
 
 fn escaped_size(value: &str) -> usize {
@@ -263,7 +256,7 @@ fn decode_row(payload: &str) -> Result<TabletRow> {
     let mut has_field = false;
     for (column, value) in row.columns.iter().zip(&row.values) {
         validate_column(&column.name)?;
-        if !names.insert(&column.name) {
+        if !names.insert(column.name.to_ascii_lowercase()) {
             bail!("duplicate IoTDB column");
         }
         if column.category == Category::Field {
@@ -873,6 +866,17 @@ mod tests {
     }
 
     #[test]
+    fn encoder_and_replay_reject_case_insensitive_duplicate_columns() {
+        let mut record = sample_record();
+        record
+            .fields
+            .insert("Device_ID".into(), TelemetryValue::Boolean(true));
+        assert!(IotdbEncoder.validate(&record).is_err());
+        let payload = r#"{"version":1,"timestamp_ms":123,"columns":[{"name":"device_id","category":"TAG","data_type":"STRING"},{"name":"Device_ID","category":"FIELD","data_type":"BOOLEAN"}],"values":["device",true]}"#;
+        assert!(decode_row(payload).is_err());
+    }
+
+    #[test]
     fn tablet_uses_table_database_typed_values_and_record_timestamps() {
         let mut second = sample_record();
         second.timestamp_ms = 456;
@@ -894,6 +898,16 @@ mod tests {
                 "values": [["device", true, 42, -7, 21.5, "ok"], ["device", true, 42, -7, 21.5, "ok"]]
             })
         );
+    }
+
+    #[test]
+    fn replay_preserves_frozen_double_value() -> anyhow::Result<()> {
+        let payload = r#"{"version":1,"timestamp_ms":123,"columns":[{"name":"value","category":"FIELD","data_type":"DOUBLE"}],"values":[1.0000000000000007]}"#;
+        let row = decode_row(payload)?;
+        let body = build_tablet("home", "devices", &[row])?;
+        let body = std::str::from_utf8(&body)?;
+        assert!(body.contains("1.0000000000000007"), "{body}");
+        Ok(())
     }
 
     #[test]

@@ -241,7 +241,7 @@ impl MqttSink {
         }
 
         let deadline = tokio::time::Instant::now() + MQTT_PUBACK_TIMEOUT;
-        loop {
+        'attempt: loop {
             if output
                 .active
                 .as_ref()
@@ -330,16 +330,22 @@ impl MqttSink {
                     }
                 };
                 match event {
-                    Event::Incoming(Incoming::ConnAck(_)) => {
+                    Event::Incoming(Incoming::ConnAck(connack)) => {
+                        // The first connection still has its requests in the client channel.
+                        let replay = output.generation != 0 && !connack.session_present;
                         output.generation = output.generation.wrapping_add(1);
-                        output
+                        let window = output
                             .active
                             .as_mut()
                             .expect("active attempt exists")
                             .window
                             .as_mut()
-                            .expect("window initialized")
-                            .connection_changed();
+                            .expect("window initialized");
+                        if replay {
+                            *window = AckWindow::new(window.count);
+                            continue 'attempt;
+                        }
+                        window.connection_changed();
                     }
                     Event::Outgoing(Outgoing::Publish(packet_id)) => {
                         output
@@ -384,6 +390,155 @@ impl Sink for MqttSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{oneshot, watch};
+
+    use crate::infrastructure::operations::OutputOperation;
+    use crate::infrastructure::wal::{
+        cursor::read_cursor, forwarder::run_forwarder, types::WalOptions, wal::Wal,
+    };
+
+    async fn read_packet(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
+        let header = stream.read_u8().await?;
+        let mut length = 0usize;
+        let mut multiplier = 1;
+        loop {
+            let byte = stream.read_u8().await?;
+            length += usize::from(byte & 127) * multiplier;
+            if byte & 128 == 0 {
+                break;
+            }
+            multiplier *= 128;
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await?;
+        Ok((header, body))
+    }
+
+    async fn read_publication(stream: &mut TcpStream) -> Result<(u16, Vec<u8>)> {
+        let (header, body) = read_packet(stream).await?;
+        anyhow::ensure!(
+            header >> 4 == 3 && header & 6 == 2,
+            "expected QoS 1 PUBLISH"
+        );
+        let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+        let id_offset = 2 + topic_len;
+        let id = u16::from_be_bytes([body[id_offset], body[id_offset + 1]]);
+        Ok((id, body[id_offset + 2..].to_vec()))
+    }
+
+    async fn acknowledge(stream: &mut TcpStream, id: u16) -> Result<()> {
+        let [high, low] = id.to_be_bytes();
+        stream.write_all(&[0x40, 2, high, low]).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mqtt_session_loss_replays_window_and_commits_only_after_all_pubacks() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (reconnected_tx, reconnected_rx) = oneshot::channel();
+        let (replayed_tx, replayed_rx) = oneshot::channel();
+        let (finish_tx, finish_rx) = oneshot::channel();
+        let (committed_tx, committed_rx) = oneshot::channel();
+        let broker = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await?;
+            anyhow::ensure!(read_packet(&mut first).await?.0 == 0x10, "expected CONNECT");
+            first.write_all(&[0x20, 2, 0, 0]).await?;
+            let (first_id, first_payload) = read_publication(&mut first).await?;
+            acknowledge(&mut first, first_id).await?;
+            let (_, second_payload) = read_publication(&mut first).await?;
+            let (_, third_payload) = read_publication(&mut first).await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(first);
+
+            let (mut second, _) = listener.accept().await?;
+            anyhow::ensure!(
+                read_packet(&mut second).await?.0 == 0x10,
+                "expected CONNECT"
+            );
+            second.write_all(&[0x20, 2, 0, 0]).await?;
+            let _ = reconnected_tx.send(());
+            let mut ids = Vec::new();
+            let mut payloads = Vec::new();
+            for _ in 0..3 {
+                let (id, payload) = read_publication(&mut second).await?;
+                ids.push(id);
+                payloads.push(payload);
+            }
+            assert_eq!(payloads, [first_payload, second_payload, third_payload]);
+            acknowledge(&mut second, ids[0]).await?;
+            acknowledge(&mut second, ids[1]).await?;
+            let _ = replayed_tx.send(());
+            finish_rx.await?;
+            acknowledge(&mut second, ids[2]).await?;
+            committed_rx.await?;
+            anyhow::Ok(())
+        });
+
+        let dir = tempfile::Builder::new()
+            .prefix("mqtt-session-loss-")
+            .tempdir_in("target")?;
+        let (wal, sub) = Wal::open_output(WalOptions {
+            dir: dir.path().to_owned(),
+            max_bytes: 128 * 1024 * 1024,
+            segment_bytes: 1024 * 1024,
+            queue_capacity: 16,
+        })
+        .await?;
+        let output = OutputOperation::new(
+            Arc::from("mqtt-test"),
+            "mqtt",
+            true,
+            sub.forwarder_state(),
+            wal.capacity_handle(),
+        );
+        let sink = Arc::new(MqttSink::new(
+            &MqttConnectionConfig {
+                host: "127.0.0.1".to_owned(),
+                port,
+                username: None,
+                password: None,
+                tls_ca_path: None,
+            },
+            "mqtt-session-loss-test",
+        )?);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let forwarder = tokio::spawn(run_forwarder(sub, sink, 3, 60_000, output, shutdown_rx));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for payload in ["first", "second", "third"] {
+            wal.append_durable(WalEvent {
+                sink_target: Some("events".to_owned()),
+                topic: "source".to_owned(),
+                ts_ms: 1,
+                payload: payload.to_owned(),
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("WAL append failed: {error:?}"))?;
+        }
+        tokio::time::timeout(Duration::from_secs(8), reconnected_rx).await??;
+        tokio::time::timeout(Duration::from_secs(8), replayed_rx).await??;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(read_cursor(dir.path())?.is_none());
+        finish_tx.send(()).expect("broker waits for final ACK");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while read_cursor(dir.path())?.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        committed_tx.send(()).expect("broker waits for cursor");
+        broker.await??;
+        forwarder.abort();
+        let _ = forwarder.await;
+        drop(wal);
+        Ok(())
+    }
 
     #[test]
     fn mqtt_publish_packet_size_includes_qos1_header_and_remaining_length() {

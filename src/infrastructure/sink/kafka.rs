@@ -4,14 +4,13 @@ use std::future::Future;
 use std::pin::Pin;
 
 use anyhow::{bail, Context, Result};
-use rdkafka::config::ClientConfig;
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord};
-use secrecy::ExposeSecret;
 use tokio::sync::Mutex;
 
 use crate::config::{sinks::validate_kafka_target, KafkaConnectionConfig};
 use crate::infrastructure::{
+    kafka::connection_config,
     sink::{json::JsonEventEncoder, Encoder, Sink, SinkError},
     wal::types::WalEvent,
 };
@@ -141,11 +140,9 @@ impl KafkaSink {
     /// # Errors
     /// Returns an error when the producer configuration is invalid.
     pub fn new(connection: &KafkaConnectionConfig, client_id: &str) -> Result<Self> {
-        let mut config = ClientConfig::new();
+        let mut config = connection_config(connection, client_id)?;
         config
-            .set("bootstrap.servers", &connection.bootstrap_servers)
-            .set("client.id", client_id)
-            .set("security.protocol", connection.security_protocol.as_str())
+            .set("allow.auto.create.topics", "false")
             .set("enable.idempotence", "true")
             .set("acks", "all")
             .set("max.in.flight.requests.per.connection", "5")
@@ -153,21 +150,6 @@ impl KafkaSink {
             .set("queue.buffering.max.messages", "16")
             .set("queue.buffering.max.kbytes", "4096")
             .set("delivery.timeout.ms", "120000");
-        if let Some(mechanism) = connection.sasl_mechanism {
-            config.set("sasl.mechanism", mechanism.as_str());
-        }
-        if let Some(username) = &connection.username {
-            config.set("sasl.username", username.expose_secret());
-        }
-        if let Some(password) = &connection.password {
-            config.set("sasl.password", password.expose_secret());
-        }
-        if let Some(path) = &connection.tls_ca_path {
-            config.set(
-                "ssl.ca.location",
-                path.to_str().context("Kafka CA path is not valid UTF-8")?,
-            );
-        }
         // librdkafka configuration errors can include the configured value.
         let producer = config
             .create()
@@ -347,6 +329,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
+    use rdkafka::config::ClientConfig;
     use rdkafka::consumer::{Consumer, StreamConsumer};
     use rdkafka::message::Message;
     use rdkafka::mocking::MockCluster;

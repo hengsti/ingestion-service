@@ -382,6 +382,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     #[test]
     fn xadd_resp_size_matches_the_encoded_resp_command() {
@@ -483,5 +484,135 @@ mod tests {
 
         assert!(slot.lock().await.is_none());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn timed_out_xadd_attempts_use_new_connections_and_ignore_old_replies() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = Client::open(format!("redis://{}/", listener.local_addr()?))?;
+        let sink = Arc::new(RedisSink::new(client));
+        let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut connection_id = 0;
+            while let Ok((stream, _)) = listener.accept().await {
+                connection_id += 1;
+                let requests_tx = requests_tx.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut reader = BufReader::new(reader);
+                    loop {
+                        let mut line = String::new();
+                        if reader
+                            .read_line(&mut line)
+                            .await
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .is_none()
+                        {
+                            break;
+                        }
+                        let Some(count) = line
+                            .trim_end()
+                            .strip_prefix('*')
+                            .and_then(|n| n.parse::<usize>().ok())
+                        else {
+                            break;
+                        };
+                        let mut args = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            line.clear();
+                            if reader.read_line(&mut line).await.is_err() {
+                                return;
+                            }
+                            let Some(len) = line
+                                .trim_end()
+                                .strip_prefix('$')
+                                .and_then(|n| n.parse::<usize>().ok())
+                            else {
+                                return;
+                            };
+                            let mut bytes = vec![0; len + 2];
+                            if reader.read_exact(&mut bytes).await.is_err() {
+                                return;
+                            }
+                            bytes.truncate(len);
+                            args.push(bytes);
+                        }
+                        if args
+                            .first()
+                            .is_some_and(|arg| arg.eq_ignore_ascii_case(b"XADD"))
+                        {
+                            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+                            if requests_tx
+                                .send((connection_id, reply_tx, closed_rx))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            let mut extra = [0; 1];
+                            tokio::select! {
+                                result = reader.read(&mut extra) => {
+                                    let _ = closed_tx.send(matches!(result, Ok(0)));
+                                    return;
+                                }
+                                result = reply_rx => {
+                                    if result.is_err() || writer.write_all(b"$3\r\n1-0\r\n").await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        } else if writer.write_all(b"+OK\r\n").await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let event = WalEvent {
+            sink_target: Some("stream".into()),
+            topic: "topic".into(),
+            ts_ms: 0,
+            payload: "{}".into(),
+        };
+        let mut old_replies = Vec::new();
+        let mut connections = Vec::new();
+        for _ in 0..2 {
+            let sink = sink.clone();
+            let event = event.clone();
+            let attempt = tokio::spawn(async move { sink.write(&[event]).await });
+            let (id, reply, closed) =
+                tokio::time::timeout(Duration::from_secs(3), requests_rx.recv())
+                    .await?
+                    .context("missing XADD")?;
+            connections.push(id);
+            old_replies.push(reply);
+            assert!(matches!(attempt.await?, Err(SinkError::Retryable(_))));
+            assert!(tokio::time::timeout(Duration::from_secs(3), closed).await??);
+        }
+        let attempt = tokio::spawn(async move { sink.write(&[event]).await });
+        let (id, reply, _closed) = tokio::time::timeout(Duration::from_secs(3), requests_rx.recv())
+            .await?
+            .context("missing active XADD")?;
+        connections.push(id);
+        assert!(connections.windows(2).all(|pair| pair[0] != pair[1]));
+        for old_reply in old_replies {
+            assert!(
+                old_reply.send(()).is_err(),
+                "retired connection still active"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !attempt.is_finished(),
+            "stale replies confirmed the active attempt"
+        );
+        reply
+            .send(())
+            .map_err(|_| anyhow::anyhow!("active connection closed"))?;
+        attempt.await??;
+        assert!(requests_rx.try_recv().is_err(), "unexpected queued XADD");
+        server.abort();
+        Ok(())
     }
 }

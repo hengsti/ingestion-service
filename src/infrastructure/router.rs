@@ -102,12 +102,20 @@ impl RouteSet {
     /// Returns an error for an invalid DLQ topic, unsupported bundle version, empty route
     /// set, invalid or overlapping filters, invalid output targets, DLQ feedback, or
     /// schema compilation failure.
-    pub fn compile(bundle: RouteBundle, dlq_topic: &str, sinks: &[NamedSink]) -> Result<Self> {
+    pub fn compile(mut bundle: RouteBundle, dlq_topic: &str, sinks: &[NamedSink]) -> Result<Self> {
         if bundle.version != 3 {
             bail!("named outputs require route manifest version 3 and explicit outputs");
         }
         if !(1..=MAX_SINKS).contains(&sinks.len()) {
             bail!("expected one to {MAX_SINKS} configured sinks");
+        }
+        for route in &mut bundle.routes {
+            for key in ["house", "room"] {
+                route
+                    .tags
+                    .entry(key.to_owned())
+                    .or_insert_with(|| TagValue::Static("undefined".to_owned()));
+            }
         }
         let outputs = bundle
             .routes
@@ -158,19 +166,11 @@ impl RouteSet {
     }
 
     fn compile_routes(
-        mut bundle: RouteBundle,
+        bundle: RouteBundle,
         outputs: Vec<Vec<CompiledOutput>>,
         dlq_topic: &str,
         sinks: &[NamedSink],
     ) -> Result<Self> {
-        for route in &mut bundle.routes {
-            for key in ["house", "room"] {
-                route
-                    .tags
-                    .entry(key.to_owned())
-                    .or_insert_with(|| TagValue::Static("undefined".to_owned()));
-            }
-        }
         if bundle.routes.is_empty() {
             bail!("route bundle must contain at least one route");
         }
@@ -244,6 +244,20 @@ impl RouteSet {
             .map(|((route, (_, topic_filter)), outputs)| {
                 let calculations = CalculationRegistry::resolve(&route.calculations, &route.fields)
                     .with_context(|| format!("route '{}' calculations are invalid", route.id))?;
+                let iotdb_output = outputs.iter().any(|output| {
+                    matches!(&sinks[output.sink_index].backend, SinkBackend::Iotdb { .. })
+                });
+                let mut iotdb_names = std::collections::BTreeSet::new();
+                if iotdb_output {
+                    iotdb_names.insert("device_id".to_owned());
+                    iotdb_names.extend(
+                        route
+                            .tags
+                            .keys()
+                            .chain(route.fields.keys())
+                            .map(|name| name.to_ascii_lowercase()),
+                    );
+                }
                 for (field, mapping) in &route.fields {
                     for output in &outputs {
                         match &sinks[output.sink_index].backend {
@@ -270,6 +284,12 @@ impl RouteSet {
                 for (field, field_type) in calculations.output_field_types() {
                     if route.tags.contains_key(field) {
                         bail!("calculation output '{field}' collides with a telemetry tag");
+                    }
+                    if iotdb_output {
+                        crate::config::routes::validate_iotdb_column(field)?;
+                        if !iotdb_names.insert(field.to_ascii_lowercase()) {
+                            bail!("calculation output '{field}' collides with an IoTDB column");
+                        }
                     }
                     for output in &outputs {
                         match &sinks[output.sink_index].backend {
@@ -394,7 +414,7 @@ impl RouteSet {
 }
 
 type DestinationField = (usize, Arc<str>, String, String);
-type IotdbDestinationColumn = (usize, Arc<str>, String);
+type IotdbDestinationColumn = (usize, String, String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IotdbColumnType {
@@ -463,11 +483,18 @@ fn register_iotdb_column_type(
     for output in outputs {
         let key = (
             output.sink_index,
-            Arc::clone(&output.target),
-            column.to_owned(),
+            output.target.to_ascii_lowercase(),
+            column.to_ascii_lowercase(),
         );
         if let Some((existing_type, existing_route)) = column_types.get(&key) {
-            if *existing_type != column_type {
+            if existing_route == &route.id {
+                bail!(
+                    "route '{}' declares duplicate column '{}' in IoTDB table '{}'",
+                    route.id,
+                    column,
+                    output.target
+                );
+            } else if *existing_type != column_type {
                 bail!(
                     "routes '{}' and '{}' declare incompatible categories or types for column '{}' in IoTDB table '{}'",
                     existing_route,
@@ -762,6 +789,139 @@ mod configured_route_tests {
             "both source integer types map to IoTDB INT64: {:?}",
             result.as_ref().err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn iotdb_rejects_case_insensitive_cross_route_schema_conflicts() -> Result<()> {
+        let schema = std::path::Path::new("config")
+            .join("schemas")
+            .join("aqara")
+            .join("aqara-p100.schema.json");
+        for (table_a, table_b, column_a, column_b, second_type) in [
+            ("Devices", "devices", "reading", "reading", "integer"),
+            ("devices", "devices", "reading", "Reading", "integer"),
+            ("Devices", "devices", "reading", "Reading", "integer"),
+        ] {
+            let mut first = route("first", "home/+/first", &schema);
+            first["outputs"] = json!([{"sink":"history", "target":table_a}]);
+            first["fields"] = json!({column_a: {"pointer":"/value", "type":"string"}});
+            let mut second = route("second", "home/+/second", &schema);
+            second["outputs"] = json!([{"sink":"history", "target":table_b}]);
+            second["fields"] = json!({column_b: {"pointer":"/value", "type":second_type}});
+            let error = RouteSet::compile(
+                bundle(vec![first, second])?,
+                "home/dlq",
+                &[iotdb_test_sink()?],
+            );
+            assert!(
+                error.is_err(),
+                "must reject conflict {table_a}.{column_a} and {table_b}.{column_b}"
+            );
+        }
+        let mut first = route("first", "home/+/first", &schema);
+        first["outputs"] = json!([{"sink":"history", "target":"Devices"}]);
+        first["tags"] = json!({"Reading":"fixed"});
+        first["fields"] = json!({"other":{"pointer":"/other", "type":"string"}});
+        let mut second = route("second", "home/+/second", &schema);
+        second["outputs"] = json!([{"sink":"history", "target":"devices"}]);
+        second["fields"] = json!({"reading":{"pointer":"/value", "type":"string"}});
+        assert!(RouteSet::compile(
+            bundle(vec![first, second])?,
+            "home/dlq",
+            &[iotdb_test_sink()?]
+        )
+        .is_err());
+        let mut first = route("first", "home/+/first", &schema);
+        first["outputs"] = json!([{"sink":"history", "target":"Devices"}]);
+        let mut compatible = route("compatible", "home/+/compatible", &schema);
+        compatible["outputs"] = json!([{"sink":"history", "target":"devices"}]);
+        compatible["fields"] = json!({"READING":{"pointer":"/value", "type":"string"}});
+        let mut independent = route("independent", "home/+/independent", &schema);
+        independent["outputs"] = json!([{"sink":"history", "target":"other"}]);
+        independent["fields"] = json!({"READING":{"pointer":"/value", "type":"integer"}});
+        assert!(RouteSet::compile(
+            bundle(vec![first, compatible, independent])?,
+            "home/dlq",
+            &[iotdb_test_sink()?]
+        )
+        .is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn iotdb_rejects_case_insensitive_duplicate_and_reserved_columns_at_startup() -> Result<()> {
+        let schema = std::path::Path::new("config")
+            .join("schemas")
+            .join("aqara")
+            .join("aqara-p100.schema.json");
+        for (tags, fields) in [
+            (
+                json!({"Time":"x"}),
+                json!({"value":{"pointer":"/value","type":"string"}}),
+            ),
+            (
+                json!({}),
+                json!({"TIME":{"pointer":"/value","type":"string"}}),
+            ),
+            (
+                json!({"Device_ID":"x"}),
+                json!({"value":{"pointer":"/value","type":"string"}}),
+            ),
+            (
+                json!({}),
+                json!({"DEVICE_ID":{"pointer":"/value","type":"string"}}),
+            ),
+            (
+                json!({"Reading":"x"}),
+                json!({"reading":{"pointer":"/value","type":"string"}}),
+            ),
+            (
+                json!({}),
+                json!({"reading":{"pointer":"/value","type":"string"}, "Reading":{"pointer":"/value","type":"string"}}),
+            ),
+            (
+                json!({"House":"x"}),
+                json!({"value":{"pointer":"/value","type":"string"}}),
+            ),
+        ] {
+            let mut configured = route("sensor", "home/+/sensor", &schema);
+            configured["tags"] = tags.clone();
+            configured["fields"] = fields.clone();
+            let result =
+                RouteSet::compile(bundle(vec![configured])?, "home/dlq", &[iotdb_test_sink()?]);
+            assert!(result.is_err(), "accepted tags {tags} and fields {fields}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn iotdb_rejects_case_insensitive_calculated_column_collision() -> Result<()> {
+        let schema = std::path::Path::new("config")
+            .join("schemas")
+            .join("aqara")
+            .join("aqara-p100.schema.json");
+        let mut configured = route("sensor", "home/+/sensor", &schema);
+        configured["fields"] = json!({
+            "temp_c": {"pointer":"/temp_c","type":"float"},
+            "rel_hum_perc": {"pointer":"/rel_hum_perc","type":"float"},
+            "DEW_POINT_C": {"pointer":"/other","type":"float"}
+        });
+        configured["calculations"] = json!(["dew_point"]);
+        assert!(RouteSet::compile(
+            bundle(vec![configured.clone()])?,
+            "home/dlq",
+            &[iotdb_test_sink()?]
+        )
+        .is_err());
+        let mut previous = route("previous", "home/+/previous", &schema);
+        previous["fields"] = json!({"dew_point_c":{"pointer":"/value","type":"float"}});
+        assert!(RouteSet::compile(
+            bundle(vec![previous, configured])?,
+            "home/dlq",
+            &[iotdb_test_sink()?]
+        )
+        .is_err());
         Ok(())
     }
 

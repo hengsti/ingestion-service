@@ -1,4 +1,6 @@
 pub mod cache;
+#[cfg(feature = "kafka")]
+pub(crate) mod kafka;
 pub(crate) mod mqtt;
 pub mod operations;
 pub mod output;

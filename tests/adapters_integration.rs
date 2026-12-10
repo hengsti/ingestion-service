@@ -22,6 +22,15 @@ use smarthome_ingest::{
     infrastructure::sink::json::JsonEventEncoder,
 };
 
+#[cfg(feature = "kafka")]
+use rdkafka::{
+    admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
+    client::DefaultClientContext,
+    consumer::{Consumer, StreamConsumer},
+    message::{BorrowedMessage, Message},
+    ClientConfig,
+};
+
 const IOTDB_USERNAME: &str = "root";
 const IOTDB_PASSWORD: &str = "root";
 const REDIS_PASSWORD: &str = "synthetic-redis-it-password";
@@ -371,15 +380,41 @@ async fn iotdb_non_query(
 }
 
 #[cfg(feature = "kafka")]
+async fn create_kafka_topic(bootstrap_servers: &str, topic: &str) -> Result<()> {
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", bootstrap_servers)
+        .create()?;
+    for result in admin
+        .create_topics(
+            &[NewTopic::new(topic, 1, TopicReplication::Fixed(1))],
+            &AdminOptions::new(),
+        )
+        .await?
+    {
+        result.map_err(|(topic, error)| anyhow!("creating Kafka topic {topic}: {error}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "kafka")]
+async fn receive_kafka(consumer: &StreamConsumer) -> Result<BorrowedMessage<'_>> {
+    Ok(tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match consumer.recv().await {
+                Err(rdkafka::error::KafkaError::MessageConsumption(
+                    rdkafka::error::RDKafkaErrorCode::BrokerTransportFailure,
+                )) => continue,
+                result => break result,
+            }
+        }
+    })
+    .await??)
+}
+
+#[cfg(feature = "kafka")]
 #[tokio::test]
 #[ignore = "requires Kafka from tests/compose.adapters.yaml"]
 async fn kafka_publishes_prepared_wal_event_and_delivery_key() -> Result<()> {
-    use rdkafka::{
-        consumer::{Consumer, StreamConsumer},
-        message::Message,
-        ClientConfig,
-    };
-
     let port = host_port("INGEST_IT_KAFKA_PORT", "19092");
     let host = host_name("INGEST_IT_KAFKA_HOST");
     let bootstrap_servers = format!("{host}:{port}");
@@ -400,6 +435,7 @@ async fn kafka_publishes_prepared_wal_event_and_delivery_key() -> Result<()> {
     let event = prepare_event(encoder.as_ref(), &record, &target)?;
     let mut expected_value = String::new();
     JsonEventEncoder.encode(&record, &mut expected_value)?;
+    create_kafka_topic(&bootstrap_servers, &target).await?;
 
     adapter_compose_action(&["stop", "kafka"])?;
     let mut write = tokio::spawn(async move {
@@ -424,7 +460,7 @@ async fn kafka_publishes_prepared_wal_event_and_delivery_key() -> Result<()> {
         .create()?;
     consumer.subscribe(&[&target])?;
 
-    let message = tokio::time::timeout(Duration::from_secs(60), consumer.recv()).await??;
+    let message = receive_kafka(&consumer).await?;
     ensure!(
         message.topic() == target,
         "Kafka delivered to the wrong topic"
@@ -437,5 +473,107 @@ async fn kafka_publishes_prepared_wal_event_and_delivery_key() -> Result<()> {
         message.payload() == Some(expected_value.as_bytes()),
         "Kafka message did not match the prepared WAL payload"
     );
+    Ok(())
+}
+
+#[cfg(feature = "kafka")]
+#[tokio::test]
+#[ignore = "requires Kafka from tests/compose.adapters.yaml"]
+async fn kafka_missing_topic_retains_wal_until_provisioned() -> Result<()> {
+    use std::sync::Arc;
+
+    use rdkafka::{Offset, TopicPartitionList};
+    use smarthome_ingest::infrastructure::{
+        operations::OutputOperation,
+        wal::{cursor::read_cursor, forwarder::run_forwarder, types::WalOptions, wal::Wal},
+    };
+
+    let port = host_port("INGEST_IT_KAFKA_PORT", "19092");
+    let host = host_name("INGEST_IT_KAFKA_HOST");
+    let bootstrap_servers = format!("{host}:{port}");
+    let id = unique_id();
+    let target = format!("ingest-missing-{id}");
+    let record = telemetry_record(&format!("sensor-{id}"));
+    let (encoder, sink) = build_output(&SinkBackend::Kafka {
+        connection: KafkaConnectionConfig {
+            bootstrap_servers: bootstrap_servers.clone(),
+            security_protocol: KafkaSecurityProtocol::Plaintext,
+            sasl_mechanism: None,
+            username: None,
+            password: None,
+            tls_ca_path: None,
+        },
+        client_id: format!("ingest-missing-{id}"),
+    })?;
+    let event = prepare_event(encoder.as_ref(), &record, &target)?;
+    let mut expected_value = String::new();
+    JsonEventEncoder.encode(&record, &mut expected_value)?;
+    let dir = tempfile::Builder::new()
+        .prefix("kafka-wal-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let (wal, sub) = Wal::open_output(WalOptions {
+        dir: dir.path().to_path_buf(),
+        max_bytes: 128 * 1024 * 1024,
+        segment_bytes: 1024 * 1024,
+        queue_capacity: 16,
+    })
+    .await?;
+    wal.append_durable(event)
+        .await
+        .map_err(|error| anyhow!("WAL append failed: {error:?}"))?;
+    let output = OutputOperation::new(
+        Arc::from("kafka-test"),
+        "kafka",
+        true,
+        sub.forwarder_state(),
+        wal.capacity_handle(),
+    );
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let forwarder = tokio::spawn(run_forwarder(sub, sink, 1, 100, output, shutdown_rx));
+
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    ensure!(
+        read_cursor(dir.path())?.is_none(),
+        "missing topic committed WAL"
+    );
+    ensure!(!forwarder.is_finished(), "forwarder exited unexpectedly");
+    let inspector: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &bootstrap_servers)
+        .set("group.id", format!("inspect-{id}"))
+        .set("allow.auto.create.topics", "false")
+        .create()?;
+    let metadata = inspector.fetch_metadata(None, Duration::from_secs(10))?;
+    ensure!(
+        metadata.topics().iter().all(|topic| topic.name() != target),
+        "producer unexpectedly created missing topic"
+    );
+
+    create_kafka_topic(&bootstrap_servers, &target).await?;
+    tokio::time::timeout(Duration::from_secs(180), async {
+        loop {
+            if read_cursor(dir.path())?.is_some() {
+                break Ok::<(), anyhow::Error>(());
+            }
+            ensure!(!forwarder.is_finished(), "forwarder exited unexpectedly");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+    let mut partitions = TopicPartitionList::new();
+    partitions.add_partition_offset(&target, 0, Offset::Beginning)?;
+    inspector.assign(&partitions)?;
+    let message = receive_kafka(&inspector).await?;
+    ensure!(message.topic() == target, "replay used the wrong topic");
+    ensure!(
+        message.key() == Some(record.device_id.as_bytes()),
+        "replay used the wrong key"
+    );
+    ensure!(
+        message.payload() == Some(expected_value.as_bytes()),
+        "replay changed the saved payload"
+    );
+    forwarder.abort();
+    let _ = forwarder.await;
+    drop(wal);
     Ok(())
 }

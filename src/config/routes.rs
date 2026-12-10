@@ -349,8 +349,12 @@ impl RouteConfig {
     }
 
     pub(crate) fn validate_iotdb_mapping(&self) -> Result<()> {
+        let mut names = BTreeSet::from(["device_id".to_owned()]);
         for key in self.tags.keys().chain(self.fields.keys()) {
-            validate_iotdb_identifier(key, "IoTDB column")?;
+            validate_iotdb_column(key)?;
+            if !names.insert(key.to_ascii_lowercase()) {
+                bail!("duplicate IoTDB column '{key}'");
+            }
         }
         for value in self.tags.values() {
             if let TagValue::Static(value) = value {
@@ -367,6 +371,14 @@ impl RouteConfig {
         }
         Ok(())
     }
+}
+
+pub(crate) fn validate_iotdb_column(value: &str) -> Result<()> {
+    validate_iotdb_identifier(value, "IoTDB column")?;
+    if value.eq_ignore_ascii_case("time") {
+        bail!("IoTDB column name is reserved");
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_iotdb_identifier(value: &str, label: &str) -> Result<()> {

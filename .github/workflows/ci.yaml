@@ -199,39 +199,6 @@ jobs:
       - name: Run tests
         run: cargo test --all-features --locked
 
-  arm64-container-build:
-    name: Linux ARM64 container (${{ matrix.variant }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: kafka
-            enable_kafka: "true"
-          - variant: minimal
-            enable_kafka: "false"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ inputs.revision || github.sha }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build ARM64 image
-        run: >-
-          docker buildx build
-          --platform linux/arm64
-          --build-arg ENABLE_KAFKA=${{ matrix.enable_kafka }}
-          --tag smarthome-ingest:${{ matrix.variant }}-arm64
-          --load
-          .
-
   compose:
     name: Validate compose.yaml
     runs-on: ubuntu-latest

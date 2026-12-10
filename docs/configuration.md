@@ -174,14 +174,17 @@ includes it by default). Build a minimal image without Kafka using
 mechanisms are `plain`, `scram-sha-256`, and `scram-sha-512`. `tls_ca_path` is valid only for
 TLS protocols. A binary without the Kafka feature rejects Kafka sink configuration at startup.
 The Kafka encoder saves the target topic, device-ID key, and canonical JSON value before WAL
-append; the sink waits for broker delivery reports. A crash before cursor commit can still
-replay a delivered message.
+append; the sink waits for broker delivery reports. Provision the target topic before sending
+data: the producer does not automatically create topics. A crash before cursor commit can
+still replay a delivered message.
 
 Redis appends the saved canonical JSON event to the configured Stream target. Successful
 `XADD` replies permit WAL cursor advancement, but Redis persistence and replication settings
 remain operator responsibilities. IoTDB targets an existing table in the configured
 table-model database; create its schema before routing data. Tag columns must be STRING,
-and field columns must match the prepared value types. The adapter sends bounded tablet
+and field columns must match the prepared value types. IoTDB table and column names are
+case-insensitive; columns within a route must be unique regardless of case, including the
+injected `device_id`, and `time` is reserved. The adapter sends bounded tablet
 requests and retains the WAL batch on errors. As with other outputs, a successful server
 response followed by a crash before cursor commit can cause replay; these adapters do not
 provide exactly-once delivery.
