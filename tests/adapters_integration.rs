@@ -402,13 +402,55 @@ async fn receive_kafka(consumer: &StreamConsumer) -> Result<BorrowedMessage<'_>>
         loop {
             match consumer.recv().await {
                 Err(rdkafka::error::KafkaError::MessageConsumption(
-                    rdkafka::error::RDKafkaErrorCode::BrokerTransportFailure,
+                    rdkafka::error::RDKafkaErrorCode::BrokerTransportFailure
+                    | rdkafka::error::RDKafkaErrorCode::AllBrokersDown,
                 )) => continue,
                 result => break result,
             }
         }
     })
     .await??)
+}
+
+#[cfg(feature = "kafka")]
+#[tokio::test]
+async fn kafka_receive_waits_for_broker_recovery() -> Result<()> {
+    use rdkafka::{
+        mocking::MockCluster,
+        producer::{FutureProducer, FutureRecord},
+        Offset, TopicPartitionList,
+    };
+
+    let cluster = MockCluster::new(1)?;
+    cluster.create_topic("recovery", 1, 1)?;
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", cluster.bootstrap_servers())
+        .create()?;
+    producer
+        .send(
+            FutureRecord::to("recovery").payload("saved").key("device"),
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(|(error, _)| error)?;
+    cluster.broker_down(-1)?;
+
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", cluster.bootstrap_servers())
+        .set("group.id", "recovery-test")
+        .create()?;
+    let mut partitions = TopicPartitionList::new();
+    partitions.add_partition_offset("recovery", 0, Offset::Beginning)?;
+    consumer.assign(&partitions)?;
+
+    let recovery = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        cluster.broker_up(-1)
+    };
+    let (message, restored) = tokio::join!(receive_kafka(&consumer), recovery);
+    restored?;
+    assert_eq!(message?.payload(), Some(b"saved".as_slice()));
+    Ok(())
 }
 
 #[cfg(feature = "kafka")]
