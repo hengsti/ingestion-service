@@ -115,10 +115,6 @@ impl AckWindow {
         }
     }
 
-    fn connection_changed(&mut self) {
-        self.current_generation_ids.clear();
-    }
-
     fn publish_sent(&mut self, packet_id: u16) {
         if packet_id != 0 {
             self.current_generation_ids.insert(packet_id);
@@ -341,11 +337,11 @@ impl MqttSink {
                             .window
                             .as_mut()
                             .expect("window initialized");
+                        // Resumed sessions can still yield PUBACKs buffered before disconnect.
                         if replay {
                             *window = AckWindow::new(window.count);
                             continue 'attempt;
                         }
-                        window.connection_changed();
                     }
                     Event::Outgoing(Outgoing::Publish(packet_id)) => {
                         output
@@ -480,9 +476,7 @@ mod tests {
             anyhow::Ok(())
         });
 
-        let dir = tempfile::Builder::new()
-            .prefix("mqtt-session-loss-")
-            .tempdir_in("target")?;
+        let dir = tempfile::tempdir()?;
         let (wal, sub) = Wal::open_output(WalOptions {
             dir: dir.path().to_owned(),
             max_bytes: 128 * 1024 * 1024,
@@ -540,6 +534,125 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn mqtt_resumed_session_accepts_buffered_puback_and_commits() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (ack_sent_tx, ack_sent_rx) = oneshot::channel();
+        let (committed_tx, committed_rx) = oneshot::channel();
+        let broker = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await?;
+            anyhow::ensure!(read_packet(&mut first).await?.0 == 0x10, "expected CONNECT");
+            first.write_all(&[0x20, 2, 0, 0]).await?;
+            let (id, _) = read_publication(&mut first).await?;
+            acknowledge(&mut first, id).await?;
+            drop(first);
+            let _ = ack_sent_tx.send(id);
+
+            let (mut second, _) = listener.accept().await?;
+            anyhow::ensure!(
+                read_packet(&mut second).await?.0 == 0x10,
+                "expected CONNECT"
+            );
+            second.write_all(&[0x20, 2, 1, 0]).await?;
+            committed_rx.await?;
+            anyhow::Ok(())
+        });
+
+        let dir = tempfile::tempdir()?;
+        let (wal, sub) = Wal::open_output(WalOptions {
+            dir: dir.path().to_owned(),
+            max_bytes: 128 * 1024 * 1024,
+            segment_bytes: 1024 * 1024,
+            queue_capacity: 16,
+        })
+        .await?;
+        let event = WalEvent {
+            sink_target: Some("events".to_owned()),
+            topic: "source".to_owned(),
+            ts_ms: 1,
+            payload: "saved".to_owned(),
+        };
+        wal.append_durable(event.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("WAL append failed: {error:?}"))?;
+        let output = OutputOperation::new(
+            Arc::from("mqtt-test"),
+            "mqtt",
+            true,
+            sub.forwarder_state(),
+            wal.capacity_handle(),
+        );
+        let sink = Arc::new(MqttSink::new(
+            &MqttConnectionConfig {
+                host: "127.0.0.1".to_owned(),
+                port,
+                username: None,
+                password: None,
+                tls_ca_path: None,
+            },
+            "mqtt-resumed-session-test",
+        )?);
+        {
+            let mut client = sink.output.lock().await;
+            client.active = Some(ActiveAttempt::new(std::slice::from_ref(&event)));
+            client
+                .client
+                .publish("events", QoS::AtLeastOnce, false, "saved")
+                .await?;
+            client
+                .active
+                .as_mut()
+                .unwrap()
+                .window
+                .as_mut()
+                .unwrap()
+                .enqueued = 1;
+            assert!(matches!(
+                client.eventloop.poll().await?,
+                Event::Incoming(Incoming::ConnAck(_))
+            ));
+            client.generation = 1;
+            let id = match client.eventloop.poll().await? {
+                Event::Outgoing(Outgoing::Publish(id)) => id,
+                event => anyhow::bail!("expected outgoing publication, got {event:?}"),
+            };
+            client
+                .active
+                .as_mut()
+                .unwrap()
+                .window
+                .as_mut()
+                .unwrap()
+                .publish_sent(id);
+            assert_eq!(ack_sent_rx.await?, id);
+            // Reproduce rumqttc buffering the PUBACK before a bulk read sees EOF.
+            client
+                .eventloop
+                .state
+                .handle_incoming_packet(Incoming::PubAck(rumqttc::PubAck::new(id)))?;
+            client.eventloop.clean();
+        }
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let forwarder = tokio::spawn(run_forwarder(sub, sink, 1, 100, output, shutdown_rx));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while read_cursor(dir.path())?.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        committed_tx
+            .send(())
+            .map_err(|_| anyhow::anyhow!("broker stopped before commit"))?;
+        broker.await??;
+        forwarder.abort();
+        let _ = forwarder.await;
+        drop(wal);
+        Ok(())
+    }
+
     #[test]
     fn mqtt_publish_packet_size_includes_qos1_header_and_remaining_length() {
         assert_eq!(mqtt_publish_packet_size(1, 0), Some(7));
@@ -559,10 +672,8 @@ mod tests {
     }
 
     #[test]
-    fn mqtt_ack_window_ignores_stale_ack_until_current_generation_publish() {
+    fn mqtt_fresh_window_ignores_stale_ack_until_new_publish() {
         let mut window = AckWindow::new(1);
-        window.publish_sent(41);
-        window.connection_changed();
         window.puback(41);
         assert!(!window.complete());
 

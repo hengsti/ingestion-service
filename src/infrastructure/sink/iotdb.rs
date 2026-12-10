@@ -21,29 +21,12 @@ pub struct IotdbEncoder;
 
 impl Encoder for IotdbEncoder {
     fn validate(&self, record: &TelemetryRecord) -> Result<()> {
-        if record.fields.is_empty() {
-            bail!("IoTDB row must contain a field");
-        }
-        let mut names = BTreeSet::new();
-        for key in record.tags.keys().chain(record.fields.keys()) {
-            validate_column(key)?;
-            if !names.insert(key.to_ascii_lowercase()) {
-                bail!("duplicate IoTDB column");
-            }
-        }
-        if record.fields.values().any(
-            |value| matches!(value, TelemetryValue::Unsigned(number) if *number > i64::MAX as u64),
-        ) {
-            bail!("unsigned field exceeds IoTDB INT64");
-        }
-        if record
-            .fields
-            .values()
-            .any(|value| matches!(value, TelemetryValue::Float(number) if !number.is_finite()))
-        {
-            bail!("IoTDB float must be finite");
-        }
-        Ok(())
+        validate_columns(record)?;
+        validate_values(record)
+    }
+
+    fn validate_compiled_route(&self, record: &TelemetryRecord) -> Result<()> {
+        validate_values(record)
     }
 
     fn validate_output(&self, target: &str, bound: usize) -> Result<()> {
@@ -94,6 +77,38 @@ impl Encoder for IotdbEncoder {
         self.validate_output(target, self.encoded_size_upper_bound(record))?;
         self.encode(record, out)
     }
+}
+
+fn validate_columns(record: &TelemetryRecord) -> Result<()> {
+    let mut names = BTreeSet::new();
+    for key in record.tags.keys().chain(record.fields.keys()) {
+        validate_column(key)?;
+        if !names.insert(key.to_ascii_lowercase()) {
+            bail!("duplicate IoTDB column");
+        }
+    }
+    Ok(())
+}
+
+fn validate_values(record: &TelemetryRecord) -> Result<()> {
+    if record.fields.is_empty() {
+        bail!("IoTDB row must contain a field");
+    }
+    if record
+        .fields
+        .values()
+        .any(|value| matches!(value, TelemetryValue::Unsigned(number) if *number > i64::MAX as u64))
+    {
+        bail!("unsigned field exceeds IoTDB INT64");
+    }
+    if record
+        .fields
+        .values()
+        .any(|value| matches!(value, TelemetryValue::Float(number) if !number.is_finite()))
+    {
+        bail!("IoTDB float must be finite");
+    }
+    Ok(())
 }
 
 const MAX_TABLET_ROWS: usize = 128;
@@ -863,6 +878,22 @@ mod tests {
             .fields
             .insert("not-valid".into(), TelemetryValue::Boolean(true));
         assert!(IotdbEncoder.validate(&record).is_err());
+    }
+
+    #[test]
+    fn compiled_route_validation_skips_columns_but_public_encoding_checks_them() {
+        let mut record = sample_record();
+        record
+            .fields
+            .insert("Device_ID".into(), TelemetryValue::Boolean(true));
+
+        assert!(IotdbEncoder.validate_compiled_route(&record).is_ok());
+        assert!(IotdbEncoder.validate(&record).is_err());
+        let mut encoded = "prefix".to_owned();
+        assert!(IotdbEncoder
+            .encode_output(&record, "devices", &mut encoded)
+            .is_err());
+        assert_eq!(encoded, "prefix");
     }
 
     #[test]

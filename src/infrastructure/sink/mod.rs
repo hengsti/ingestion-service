@@ -76,6 +76,17 @@ pub trait Encoder: Send + Sync {
         Ok(())
     }
 
+    /// Validates a record selected by a compiled route before output preparation.
+    ///
+    /// Encoders may rely on constraints already guaranteed by route compilation while
+    /// retaining runtime checks in [`Self::validate`] for direct callers.
+    ///
+    /// # Errors
+    /// Returns an error when the record cannot be represented by this backend.
+    fn validate_compiled_route(&self, record: &TelemetryRecord) -> Result<()> {
+        self.validate(record)
+    }
+
     /// Validates destination-specific constraints using the saved target and encoded-size bound.
     ///
     /// # Errors

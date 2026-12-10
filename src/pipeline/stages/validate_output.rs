@@ -59,7 +59,7 @@ impl PipelineStage for ValidateOutputStage {
                 let index = output.sink_index();
                 let encoder = self.encoders.get(index).context("missing output encoder")?;
                 let bound = encoder.encoded_size_upper_bound_for_output(record, output.target());
-                if encoder.validate(record).is_err()
+                if encoder.validate_compiled_route(record).is_err()
                     || encoder.validate_output(output.target(), bound).is_err()
                     || wal_record_frame_size_with_target(topic.len(), bound, Some(output.target()))
                         .is_err()
