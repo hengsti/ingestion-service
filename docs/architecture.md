@@ -39,7 +39,9 @@ route, and mapped record in a `PipelineContext`. The pipeline stages are:
    data so repeated pointers cannot amplify one input without limit.
 4. **validate_output** — enforce the selected route's tags and field types, timestamps,
    values and control-character rules, optional output schema, and every selected
-   encoder's conservative output-WAL size bound before caching or encoding.
+   encoder's target-aware conservative size bound before caching or encoding. MQTT
+   output checks the complete QoS 1 packet, including its saved target and protocol
+   framing, against a 1 MiB limit.
 5. **cache_update** — update latest state only when the route enables caching.
 6. **persist** — synchronously encode each selected output, check its actual WAL size,
    append to the independent output WALs, and await durable completion from all selected
@@ -54,8 +56,8 @@ stages, and an unmarked stop is deferred. A supplementary DLQ publication failur
 quarantine is logged, not recursively republished.
 
 The canonical record contains a configured measurement, typed tags and fields, device ID,
-source topic, frozen timestamp in epoch milliseconds, and MQTT retained metadata. The
-reserved `device_id` tag and `mqtt_retained` boolean field are added for every route.
+source topic, frozen timestamp in epoch milliseconds, and optional source retained metadata.
+The reserved `device_id` tag is added for every route; source metadata is not injected as a field.
 Calculations are resolved during route compilation; there are no firmware-only transform
 branches. Static output names, control characters, and tag/field/calculation collisions
 are checked when routes compile.
@@ -83,9 +85,28 @@ pair and one independent WAL forwarder per configured output. The synchronous en
 receives a validated `TelemetryRecord` and performs no I/O.
 Its allocation-free size bound must cover every byte it will append and saturate on
 overflow; an underestimate can cause excessive allocation or a cache update before
-persistence rejects the actual output.
-The Influx encoder uses the existing point builder for sorting and escaping, handles every
-configured scalar type, and always writes the record timestamp with `precision=ms`.
+persistence rejects the actual output. The Influx encoder uses the existing point builder
+for sorting and escaping, handles every configured scalar type, and always writes the
+record timestamp with `precision=ms`. MQTT and Redis use the versioned canonical JSON event
+described in [Messages and Routing](messages-and-routing.md). Kafka freezes its topic, key,
+and canonical value in the WAL before sending and waits for delivery reports. IoTDB freezes
+the checked typed row layout before append, then groups compatible rows into bounded tablet
+requests.
+
+MQTT output owns a separate persistent-session client and event loop for each configured
+sink. It publishes the saved target and payload at QoS 1 with `retain=false`, submits at
+most 16 messages per window in WAL order, and reports success only after every matching
+broker PUBACK. A timeout keeps that attempt and its packet-ID state; the WAL forwarder
+cannot overlap a retry or advance its cursor before confirmation. A crash after broker
+receipt but before cursor commit can still replay a publication; this is at-least-once,
+not exactly-once delivery.
+
+Redis writes each saved event to its target Stream with bounded XADD pipelines. Kafka uses
+an idempotent producer and acknowledges only after delivery reports, but WAL replay after a
+crash can still duplicate a broker-accepted message. IoTDB uses its table-model
+`insertTablet` REST endpoint and bounded, schema-compatible batches. The IoTDB database and
+tables are provisioned outside this service; a successful REST response is not a guarantee
+of server-side persistence beyond the configured IoTDB durability policy.
 
 The forwarders maintain independent bounded batches and cursors. Within each output, a
 failed write blocks later writes to that output without preventing other outputs from
@@ -112,7 +133,8 @@ partial batch during shutdown. It advances only its own commit cursor after a su
 write. Both retryable and permanent failures retain that output's batch without advancing
 its cursor. Forwarders are supervised independently.
 A crash after a successful sink write but before cursor commit can replay the write; this is
-not exactly-once delivery. InfluxDB identifies points by measurement, tag set, and
+not exactly-once delivery. MQTT replay uses the same saved topic and payload, and broker
+PUBACK confirms broker receipt rather than downstream processing. InfluxDB identifies points by measurement, tag set, and
 timestamp, so same-identity writes merge fields and may overwrite matching fields. The
 route cutover does not change delivery-outcome behavior tracked separately in #32.
 

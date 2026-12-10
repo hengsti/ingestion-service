@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Context, Result};
-use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, Outgoing, QoS};
+use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, Outgoing, Publish, QoS, Transport};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -24,6 +24,17 @@ const SENSOR_FAMILY: &str = "routes/firmware-sensor.json";
 const DEFAULT_WAL_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const USER: &str = "ingest-test";
 const PASSWORD: &str = "synthetic-test-password";
+
+fn mqtt_test_options(client_id: impl Into<String>, port: u16) -> MqttOptions {
+    let mut options = MqttOptions::new(client_id, "127.0.0.1", port);
+    options.set_transport(Transport::tls(
+        include_bytes!("../fixtures/broker/tls-ca.pem").to_vec(),
+        None,
+        None,
+    ));
+    options.set_credentials(USER, PASSWORD);
+    options
+}
 
 /// Checks the recovery set without assuming exactly-once delivery or Influx row retention.
 ///
@@ -52,9 +63,12 @@ pub struct Harness {
     child: Option<Child>,
     client_id: String,
     mqtt_port: u16,
+    api_port: u16,
     api_url: String,
     influx_url: String,
     mirror_url: Option<String>,
+    mqtt_output_topic: Option<String>,
+    output_subscriber_id: Option<String>,
     bucket: String,
     pub wal_max_bytes: u64,
     cache_port: u16,
@@ -345,7 +359,7 @@ impl Harness {
     /// Returns an error if services are unavailable, not isolated, or lack durable sessions.
     pub async fn connect() -> Result<Self> {
         let project = std::env::var("INGEST_IT_PROJECT").unwrap_or_else(|_| "ingest-it".into());
-        let mqtt_port = service_port(&project, "emqx", "1883")?;
+        let mqtt_port = service_port(&project, "emqx", "8883")?;
         let api_port = service_port(&project, "emqx", "18083")?;
         let influx_port = service_port(&project, "influxdb", "8086")?;
         let artifacts = root().join("target").join("broker-integration");
@@ -367,9 +381,12 @@ impl Harness {
             child: None,
             client_id: format!("ingest-it-{}-{nonce}", std::process::id()),
             mqtt_port,
+            api_port,
             api_url: format!("http://127.0.0.1:{api_port}"),
             influx_url: format!("http://127.0.0.1:{influx_port}"),
             mirror_url: None,
+            mqtt_output_topic: None,
+            output_subscriber_id: None,
             bucket: USER.to_owned(),
             wal_max_bytes: DEFAULT_WAL_MAX_BYTES,
             cache_port: listeners[0].local_addr()?.port(),
@@ -435,6 +452,11 @@ impl Harness {
         Ok(harness)
     }
 
+    /// Configures the history route to publish canonical JSON to a separate MQTT topic.
+    pub fn use_mqtt_output(&mut self, topic: String) {
+        self.mqtt_output_topic = Some(topic);
+    }
+
     /// Starts the compiled debug test binary with disposable journal directories.
     ///
     /// # Errors
@@ -460,6 +482,26 @@ impl Harness {
             self.mirror_url.as_deref(),
             self.wal_max_bytes,
         )?;
+        if let Some(topic) = &self.mqtt_output_topic {
+            retarget_history(&self.dir, topic)?;
+            write_json(
+                self.dir.join("sinks.json"),
+                &json!({
+                    "version": 1,
+                    "sinks": [{
+                        "id": "history",
+                        "type": "mqtt",
+                        "host": "127.0.0.1",
+                        "port": self.mqtt_port,
+                        "client_id": format!("{}-output", self.client_id),
+                        "username_env": "MQTT_USERNAME",
+                        "password_env": "MQTT_PASSWORD",
+                        "tls_ca_path": root().join("tests/fixtures/broker/tls-ca.pem"),
+                        "wal_max_bytes": self.wal_max_bytes
+                    }]
+                }),
+            )?;
+        }
         let shutdown = self.dir.join("shutdown.request");
         if shutdown.exists() {
             fs::remove_file(shutdown)?;
@@ -490,6 +532,10 @@ impl Harness {
             .append(true)
             .open(self.dir.join("ingest.log"))?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_smarthome-ingest"));
+        let tls_ca_path = root().join("tests/fixtures/broker/tls-ca.pem");
+        let tls_ca_path = tls_ca_path
+            .to_str()
+            .context("TLS CA path is not valid UTF-8")?;
         // Do not inherit production secrets or removed MQTT topic variables.
         let inherited: Vec<_> = std::env::vars_os()
             .filter(|(key, _)| {
@@ -509,6 +555,7 @@ impl Harness {
                 ("MQTT_HOST", "127.0.0.1"),
                 ("MQTT_USERNAME", USER),
                 ("MQTT_PASSWORD", PASSWORD),
+                ("MQTT_TLS_CA_PATH", tls_ca_path),
                 ("MQTT_CLEAN_SESSION", "false"),
                 ("MQTT_TOPIC_DLQ", "ingest-it/dlq"),
                 (TOKEN_ENV, TOKEN),
@@ -681,9 +728,7 @@ impl Harness {
         retained: bool,
     ) -> Result<()> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let mut options =
-            MqttOptions::new(format!("it-publisher-{nonce}"), "127.0.0.1", self.mqtt_port);
-        options.set_credentials(USER, PASSWORD);
+        let mut options = mqtt_test_options(format!("it-publisher-{nonce}"), self.mqtt_port);
         options.set_max_packet_size(128 * 1024, 128 * 1024);
         let (client, mut eventloop) = AsyncClient::new(options, 4);
         client.publish(topic, qos, retained, payload).await?;
@@ -705,6 +750,36 @@ impl Harness {
         .await
         .context("publisher PUBACK timeout")??;
         Ok(())
+    }
+
+    /// Subscribes to an MQTT output topic and confirms the subscription before returning.
+    ///
+    /// # Errors
+    /// Returns an error on MQTT failure or bounded subscription timeout.
+    pub async fn subscribe_output(&mut self, topic: &str) -> Result<MqttOutputSubscriber> {
+        let client_id = format!("it-output-subscriber-{}", self.client_id);
+        let mut options = mqtt_test_options(client_id.clone(), self.mqtt_port);
+        options.set_clean_session(false);
+        let (client, mut eventloop) = AsyncClient::new(options, 4);
+        client.subscribe(topic, QoS::AtLeastOnce).await?;
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                if matches!(
+                    eventloop.poll().await?,
+                    Event::Incoming(Incoming::SubAck(_))
+                ) {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await
+        .context("output subscriber SUBACK timeout")??;
+        self.output_subscriber_id = Some(client_id);
+        Ok(MqttOutputSubscriber {
+            topic: topic.to_owned(),
+            _client: client,
+            eventloop,
+        })
     }
 
     /// Pairs the source's post-flush PUBACK trace with actual broker inflight state.
@@ -948,8 +1023,7 @@ impl Harness {
     /// Returns an error on MQTT takeover failure or timeout.
     pub async fn disconnect(&self) -> Result<()> {
         // Management DELETE also destroys the session; MQTT takeover preserves it.
-        let mut options = MqttOptions::new(&self.client_id, "127.0.0.1", self.mqtt_port);
-        options.set_credentials(USER, PASSWORD);
+        let mut options = mqtt_test_options(self.client_id.clone(), self.mqtt_port);
         options.set_clean_session(false);
         options.set_manual_acks(true);
         let (_client, mut eventloop) = AsyncClient::new(options, 4);
@@ -1100,12 +1174,11 @@ impl Harness {
     /// # Errors
     /// Returns an error if Compose restart or subsequent health verification fails.
     pub fn restart_broker(&self) -> Result<()> {
-        let api_port = service_port(&self.project, "emqx", "18083")?;
         // Docker can reassign published port 0 on restart. Preserve the MQTT manifest identity.
         let mut command = compose_command(&self.project)?;
         command
             .env("INGEST_IT_MQTT_PORT", self.mqtt_port.to_string())
-            .env("INGEST_IT_EMQX_API_PORT", api_port.to_string())
+            .env("INGEST_IT_EMQX_API_PORT", self.api_port.to_string())
             .args([
                 "up",
                 "-d",
@@ -1116,6 +1189,15 @@ impl Harness {
                 "emqx",
             ]);
         run_command(command)?;
+        Ok(())
+    }
+
+    /// Stops only the test broker while preserving its project-scoped persistent volumes.
+    ///
+    /// # Errors
+    /// Returns an error if Compose cannot stop the broker.
+    pub fn stop_broker(&self) -> Result<()> {
+        compose(&self.project, &["stop", "emqx"])?;
         Ok(())
     }
 
@@ -1329,12 +1411,51 @@ impl Harness {
             .send()
             .await?
             .error_for_status()?;
+        if let Some(client_id) = &self.output_subscriber_id {
+            self.http
+                .delete(format!("{}/api/v5/clients/{client_id}", self.api_url))
+                .basic_auth("ingest-it-api", Some("synthetic-api-secret"))
+                .send()
+                .await?
+                .error_for_status()?;
+        }
         fs::write(
             evidence.join("result.txt"),
             "passed; process-crash evidence, not power-loss or exactly-once proof\n",
         )?;
         self.success = true;
         Ok(())
+    }
+}
+
+/// A subscriber for observing real MQTT output publications in isolated broker tests.
+pub struct MqttOutputSubscriber {
+    topic: String,
+    _client: AsyncClient,
+    eventloop: rumqttc::EventLoop,
+}
+
+impl MqttOutputSubscriber {
+    /// Waits for the next publication on the configured output topic.
+    ///
+    /// # Errors
+    /// Returns an error on MQTT failure or bounded receive timeout.
+    pub async fn receive(&mut self) -> Result<Publish> {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                match self.eventloop.poll().await {
+                    Ok(Event::Incoming(Incoming::Publish(publish)))
+                        if publish.topic == self.topic =>
+                    {
+                        return Ok::<_, anyhow::Error>(publish);
+                    }
+                    Ok(_) => {}
+                    Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+                }
+            }
+        })
+        .await
+        .context("MQTT output receive timeout")?
     }
 }
 

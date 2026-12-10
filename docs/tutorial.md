@@ -101,7 +101,7 @@ The service starts:
 - The cache HTTP API on `CACHE_BIND`.
 - The Prometheus endpoint on `METRICS_BIND`.
 - The MQTT connection and subscriptions configured in `config/routes.json`.
-- Independent output WAL writers and forwarders (InfluxDB today).
+- Independent output WAL writers and forwarders for the configured sinks.
 - A worker pool with 2 to 8 workers, based on available CPU parallelism.
 
 ## 4. Publish a Sensor Payload

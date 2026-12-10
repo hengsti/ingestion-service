@@ -107,15 +107,11 @@
         "vibration_detection": {
           "type": "string",
           "minLength": 1
-        },
-        "mqtt_retained": {
-          "type": "boolean"
         }
       },
       "required": [
         "contact",
-        "linkquality",
-        "mqtt_retained"
+        "linkquality"
       ]
     },
     "source_topic": {
@@ -133,7 +129,6 @@
     "timestamp_ms",
     "tags",
     "fields",
-    "source_topic",
-    "retained"
+    "source_topic"
   ]
 }

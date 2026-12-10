@@ -112,6 +112,7 @@ history-dependent calculations.
 | `tests/batcher.rs`, `tests/output_journals.rs`, `tests/fan_out.rs` | Sink forwarding, independent journal ownership, and durable fan-out |
 | `tests/common/mod.rs` | Shared integration test helpers |
 | `tests/broker_integration.rs`, `tests/common/broker.rs` | Isolated real EMQX/InfluxDB process driver and baseline probes |
+| `tests/adapters_integration.rs`, `tests/compose.adapters.yaml` | Isolated Redis, Kafka, and IoTDB output tests |
 
 Many modules also contain unit tests next to implementation code.
 
@@ -235,6 +236,35 @@ For a custom project use its exact `-p` value. On failure retain diagnostic file
 `down` without `-v` stops that project's containers without deleting its named test volumes.
 Never point this command at the Server project or production volume names.
 
+## Run the isolated output-adapter integration tests
+
+These ignored tests use only the pinned Redis, Kafka, and IoTDB services in
+`tests/compose.adapters.yaml`, loopback ports, and synthetic credentials. They create
+uniquely named Redis streams and IoTDB databases and a unique Kafka topic. Do not point the
+fixture at production services. Kafka requires the `kafka` Cargo feature and the test job
+builds with all features. IoTDB uses HTTPS with a test CA; authenticated EMQX tests also use
+TLS with a separate test listener.
+
+On Windows, from the repository root:
+
+```powershell
+$env:INGEST_ADAPTERS_PROJECT = "ingest-adapters-local"
+docker compose -f .\tests\compose.adapters.yaml -p $env:INGEST_ADAPTERS_PROJECT up -d --wait
+cargo test --all-features --locked --test adapters_integration -- --ignored --test-threads=1
+docker compose -f .\tests\compose.adapters.yaml -p $env:INGEST_ADAPTERS_PROJECT down -v --remove-orphans
+```
+
+Use the same project name for start, tests, and cleanup. The adapters bind only to
+`127.0.0.1`; optional `INGEST_IT_REDIS_PORT`, `INGEST_IT_KAFKA_PORT`, and
+`INGEST_IT_IOTDB_PORT` variables override their host ports. When running tests from a
+container on the same Compose network, set `INGEST_IT_REDIS_HOST=redis`,
+`INGEST_IT_KAFKA_HOST=kafka`, and `INGEST_IT_IOTDB_HOST=iotdb`, and use container ports
+6379, 9092, and 18080 respectively. The tests verify acknowledged
+Redis stream writes, Kafka topic/key/value delivery, and IoTDB table rows. Ordinary
+`cargo test` runs skip these container tests. CI runs them in a separate Linux job and preserves
+bounded container logs on failure; failed local runs should retain the test volumes until
+diagnostics are collected.
+
 ## Add a Pipeline Stage
 
 1. Add a new stage module under `src/pipeline/stages/`.
@@ -323,9 +353,10 @@ Steps:
 5. Run `cargo clippy --all-targets --all-features --locked -- -D warnings`.
 6. Run `cargo test --all-features --locked`.
 
-Two parallel jobs run the isolated EMQX/InfluxDB tests and validate Compose plus
-its environment contract against `src/config.rs`. Historical revisions called
-by CD run the broker suite only if their source includes its complete harness.
+Dedicated jobs run the isolated EMQX/InfluxDB and Redis/Kafka/IoTDB tests. Another job
+validates Compose plus its environment contract against `src/config.rs`. Historical
+revisions called by CD run each integration suite only if its source includes the complete
+harness.
 
 ## CD
 

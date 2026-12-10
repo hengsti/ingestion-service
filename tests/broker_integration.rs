@@ -197,6 +197,102 @@ fn test_compose_stack_is_isolated_and_uses_deployment_images() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires the isolated EMQX/InfluxDB Compose stack"]
+async fn test_mqtt_output_confirms_saved_json_in_order_across_windows() -> Result<()> {
+    let mut harness = broker::Harness::connect().await?;
+    let output_topic = format!("ingest-it/output/{}", harness.client_id());
+    harness.use_mqtt_output(output_topic.clone());
+    let result = async {
+        harness.start_with_env(
+            Some("before_sink"),
+            &[("BATCH_SIZE", "20"), ("FLUSH_INTERVAL_MS", "1000")],
+        )?;
+        harness.wait_ready().await?;
+        let mut subscriber = harness.subscribe_output(&output_topic).await?;
+
+        for sequence in 1..=20 {
+            let device = harness.device_id("mqtt-output");
+            let (topic, payload) = broker::sensor_payload(&device, sequence)?;
+            harness.publish(&topic, payload).await?;
+        }
+        harness.wait_subscriber_ack(20).await?;
+        harness.wait_barrier("before_sink").await?;
+        let saved = harness.journal_records(broker::HISTORY_JOURNAL)?;
+        assert_eq!(saved.len(), 20);
+        let expected: Vec<_> = saved.iter().map(|event| event.payload.clone()).collect();
+
+        harness.release("before_sink")?;
+        let mut received = Vec::with_capacity(expected.len());
+        for _ in 0..expected.len() {
+            let publication = subscriber.receive().await?;
+            assert_eq!(publication.topic, output_topic);
+            assert_eq!(publication.qos, rumqttc::QoS::AtLeastOnce);
+            assert!(!publication.retain);
+            received.push(String::from_utf8(publication.payload.to_vec())?);
+        }
+        assert_eq!(received, expected);
+        harness.wait_committed(20).await?;
+        Ok(())
+    }
+    .await;
+    harness.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated EMQX/InfluxDB Compose stack"]
+async fn test_mqtt_output_reconnects_and_confirms_the_saved_batch() -> Result<()> {
+    let mut harness = broker::Harness::connect().await?;
+    let output_topic = format!("ingest-it/output/{}", harness.client_id());
+    harness.use_mqtt_output(output_topic.clone());
+    let mut broker_stopped = false;
+    let result = async {
+        harness.start_with_env(
+            Some("before_sink"),
+            &[("BATCH_SIZE", "20"), ("FLUSH_INTERVAL_MS", "1000")],
+        )?;
+        harness.wait_ready().await?;
+        let mut subscriber = harness.subscribe_output(&output_topic).await?;
+
+        for sequence in 1..=20 {
+            let device = harness.device_id("mqtt-reconnect");
+            let (topic, payload) = broker::sensor_payload(&device, sequence)?;
+            harness.publish(&topic, payload).await?;
+        }
+        harness.wait_subscriber_ack(20).await?;
+        harness.wait_barrier("before_sink").await?;
+        let saved = harness.journal_records(broker::HISTORY_JOURNAL)?;
+        assert_eq!(saved.len(), 20);
+        let expected: Vec<_> = saved.iter().map(|event| event.payload.clone()).collect();
+
+        harness.stop_broker()?;
+        broker_stopped = true;
+        harness.release("before_sink")?;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        harness.restart_broker()?;
+        broker_stopped = false;
+
+        let mut received = Vec::with_capacity(expected.len());
+        for _ in 0..expected.len() {
+            let publication = subscriber.receive().await?;
+            assert_eq!(publication.topic, output_topic);
+            assert_eq!(publication.qos, rumqttc::QoS::AtLeastOnce);
+            assert!(!publication.retain);
+            received.push(String::from_utf8(publication.payload.to_vec())?);
+        }
+        assert_eq!(received, expected);
+        harness.wait_committed(20).await?;
+        Ok(())
+    }
+    .await;
+    let restore_broker = if broker_stopped {
+        harness.restart_broker()
+    } else {
+        Ok(())
+    };
+    harness.finish(result.and(restore_broker)).await
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated EMQX/InfluxDB Compose stack"]
 async fn test_shelly_electrical_fields_and_omissions_persist_for_both_bindings() -> Result<()> {
     let mut harness = broker::Harness::connect().await?;
     let result = async {
@@ -362,7 +458,6 @@ async fn test_firmware_sensor_happy_path_observes_subscriber_ack_and_written_fie
             ("device_class", "esp32p4-bme680", "string"),
             ("firmware_version", "1.0.0", "string"),
             ("iaq_text", "Air quality is Good", "string"),
-            ("mqtt_retained", "false", "boolean"),
             ("time_valid", "true", "boolean"),
             ("test_id", test_id.as_str(), "string"),
             ("_time", "2023-11-14T22:13:20.001Z", "dateTime:RFC3339"),
@@ -1249,7 +1344,6 @@ async fn test_driver_status_zigbee_and_broker_restart_preserve_session() -> Resu
             ("device_class", "esp32p4-bme680", "string"),
             ("ip_address", "192.168.1.42", "string"),
             ("time_valid", "true", "boolean"),
-            ("mqtt_retained", "false", "boolean"),
             ("_time", "2023-11-14T22:13:20.001Z", "dateTime:RFC3339"),
         ] {
             assert_field(&fields, name, value, datatype)?;
@@ -1260,7 +1354,6 @@ async fn test_driver_status_zigbee_and_broker_restart_preserve_session() -> Resu
             ("temp_c", "22.5", "double"),
             ("rel_hum_perc", "45", "double"),
             ("dew_point_c", "9.964857762639978", "double"),
-            ("mqtt_retained", "false", "boolean"),
             ("_time", "2023-11-14T22:13:20.002Z", "dateTime:RFC3339"),
         ] {
             assert_field(&fields, name, value, datatype)?;
@@ -1519,7 +1612,7 @@ async fn test_qos0_rejection_and_retained_snapshot_have_explicit_outcomes() -> R
         harness.wait_ready().await?;
         harness.wait_subscriber_ack(1).await?;
         let fields = harness.query_fields(&format!("{device}-1")).await?;
-        assert_field(&fields, "mqtt_retained", "true", "boolean")?;
+        assert_field(&fields, "temp_c", "22.5", "double")?;
         let (qos0_topic, raw) = broker::sensor_payload(&device, 2)?;
         harness
             .publish_with(&qos0_topic, raw, rumqttc::QoS::AtMostOnce, false)

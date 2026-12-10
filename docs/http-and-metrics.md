@@ -76,8 +76,7 @@ typed field map produced by the selected route:
         "temp_c": 22.5,
         "rel_hum_perc": 45.0,
         "iaq_score": 85.0,
-        "iaq_text": "Air quality is Good",
-        "mqtt_retained": false
+        "iaq_text": "Air quality is Good"
       }
     }
   ]

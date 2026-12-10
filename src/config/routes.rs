@@ -347,6 +347,51 @@ impl RouteConfig {
         }
         Ok(())
     }
+
+    pub(crate) fn validate_iotdb_mapping(&self) -> Result<()> {
+        let mut names = BTreeSet::from(["device_id".to_owned()]);
+        for key in self.tags.keys().chain(self.fields.keys()) {
+            validate_iotdb_column(key)?;
+            if !names.insert(key.to_ascii_lowercase()) {
+                bail!("duplicate IoTDB column '{key}'");
+            }
+        }
+        for value in self.tags.values() {
+            if let TagValue::Static(value) = value {
+                validate_line_text(value, "IoTDB tag value")?;
+            }
+        }
+        for mapping in self.fields.values() {
+            if let Some(Value::String(value)) = &mapping.default {
+                validate_line_text(value, "IoTDB string field")?;
+            }
+        }
+        if let DeviceIdSource::Fixed(value) = &self.device_id {
+            validate_line_text(value, "IoTDB device identity")?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_iotdb_column(value: &str) -> Result<()> {
+    validate_iotdb_identifier(value, "IoTDB column")?;
+    if value.eq_ignore_ascii_case("time") {
+        bail!("IoTDB column name is reserved");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_iotdb_identifier(value: &str, label: &str) -> Result<()> {
+    let mut bytes = value.bytes();
+    if value.len() > 255
+        || !bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        bail!("{label} must be a 1..255 byte ASCII identifier");
+    }
+    Ok(())
 }
 
 /// Validates a literal bucket name without including its value in diagnostics.
@@ -401,7 +446,7 @@ fn validate_mapping_key(key: &str) -> Result<()> {
     if key.is_empty() {
         bail!("tag and field names must not be empty");
     }
-    if matches!(key, "device_id" | "mqtt_retained") {
+    if key == "device_id" {
         bail!("tag or field name '{key}' is reserved");
     }
     Ok(())
@@ -1295,13 +1340,7 @@ mod tests {
 
     #[test]
     fn test_route_config_rejects_reserved_mapping_names() {
-        let reserved = [
-            "device_id",
-            "mqtt_retained",
-            "_field",
-            "_measurement",
-            "time",
-        ];
+        let reserved = ["device_id", "_field", "_measurement", "time"];
 
         for key in reserved {
             let mut field = valid_bundle();

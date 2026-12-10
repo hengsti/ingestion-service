@@ -2,7 +2,10 @@ use std::{env, fs, path::Path, process::Command};
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
-use smarthome_ingest::config::sinks::preflight;
+use smarthome_ingest::config::{
+    sinks::{preflight, preflight_with_source},
+    MqttConnectionConfig, MqttSourceConfig,
+};
 
 const DLQ: &str = "example/dlq";
 const SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
@@ -132,6 +135,7 @@ fn preflight_rejects_mixed_manifests_and_invalid_output_bindings() -> Result<()>
         })?;
         assert!(compile(root.path()).is_err());
     }
+
     for (file, key, value) in [
         ("routes.json", "version", json!(2)),
         ("routes.json", "routes", json!([])),
@@ -151,6 +155,153 @@ fn preflight_rejects_mixed_manifests_and_invalid_output_bindings() -> Result<()>
     edit(root.path(), "family.json", |doc| {
         doc["routes"][0]["sink_target"] = json!("legacy")
     })?;
+    assert!(compile(root.path()).is_err());
+    Ok(())
+}
+
+fn configure_mqtt_output(root: &Path, target: &str, client_id: &str, host: &str) -> Result<()> {
+    edit(root, "sinks.json", |doc| {
+        let output = &mut doc["sinks"][0];
+        *output = json!({
+            "id": "history",
+            "type": "mqtt",
+            "host": host,
+            "port": 1883,
+            "client_id": client_id,
+            "wal_max_bytes": 67108864
+        });
+    })?;
+    edit(root, "family.json", |doc| {
+        doc["routes"][0]["outputs"][0]["target"] = json!(target);
+    })
+}
+
+fn source_config(host: &str, client_id: &str) -> MqttSourceConfig {
+    MqttSourceConfig {
+        connection: MqttConnectionConfig {
+            host: host.to_owned(),
+            port: 1883,
+            username: None,
+            password: None,
+            tls_ca_path: None,
+        },
+        client_id: client_id.to_owned(),
+        clean_session: false,
+    }
+}
+
+#[test]
+fn preflight_rejects_same_broker_mqtt_input_and_dlq_loops() -> Result<()> {
+    for target in ["example/sample", DLQ] {
+        let root = fixture()?;
+        configure_mqtt_output(root.path(), target, "output-client", "broker.example")?;
+        let result = preflight_with_source(
+            root.path().join("sinks.json"),
+            root.path().join("routes.json"),
+            SEGMENT_BYTES,
+            DLQ,
+            Some(&source_config("BROKER.EXAMPLE", "input-client")),
+            |_| Some("fixture-token".into()),
+        );
+        assert!(result.is_err(), "accepted same-broker loop target {target}");
+    }
+    Ok(())
+}
+
+#[test]
+fn preflight_allows_same_mqtt_topic_on_different_brokers() -> Result<()> {
+    let root = fixture()?;
+    configure_mqtt_output(
+        root.path(),
+        "example/sample",
+        "same-client",
+        "output.example",
+    )?;
+
+    let (_, routes) = preflight_with_source(
+        root.path().join("sinks.json"),
+        root.path().join("routes.json"),
+        SEGMENT_BYTES,
+        DLQ,
+        Some(&source_config("input.example", "same-client")),
+        |_| Some("fixture-token".into()),
+    )?;
+
+    assert_eq!(
+        routes
+            .select("example/sample")
+            .context("fixture route")?
+            .outputs()[0]
+            .target(),
+        "example/sample"
+    );
+    Ok(())
+}
+
+#[test]
+fn preflight_rejects_same_client_id_on_the_same_mqtt_broker() -> Result<()> {
+    let root = fixture()?;
+    configure_mqtt_output(
+        root.path(),
+        "output/events",
+        "shared-client",
+        "broker.example",
+    )?;
+
+    let result = preflight_with_source(
+        root.path().join("sinks.json"),
+        root.path().join("routes.json"),
+        SEGMENT_BYTES,
+        DLQ,
+        Some(&source_config("broker.example", "shared-client")),
+        |_| Some("fixture-token".into()),
+    );
+
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[test]
+fn preflight_rejects_duplicate_client_ids_between_mqtt_sinks_on_same_broker() -> Result<()> {
+    let root = fixture()?;
+    configure_mqtt_output(
+        root.path(),
+        "output/events",
+        "shared-client",
+        "broker.example",
+    )?;
+    edit(root.path(), "sinks.json", |doc| {
+        doc["sinks"][1] = json!({
+            "id": "events",
+            "type": "mqtt",
+            "host": "BROKER.EXAMPLE",
+            "port": 1883,
+            "client_id": "shared-client",
+            "wal_max_bytes": 67108864
+        });
+    })?;
+    edit(root.path(), "family.json", |doc| {
+        doc["routes"][0]["outputs"][1]["target"] = json!("output/secondary");
+    })?;
+
+    let result = preflight_with_source(
+        root.path().join("sinks.json"),
+        root.path().join("routes.json"),
+        SEGMENT_BYTES,
+        DLQ,
+        None,
+        |_| Some("fixture-token".into()),
+    );
+
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[test]
+fn preflight_rejects_mqtt_publish_wildcards() -> Result<()> {
+    let root = fixture()?;
+    configure_mqtt_output(root.path(), "output/+", "output-client", "broker.example")?;
+
     assert!(compile(root.path()).is_err());
     Ok(())
 }

@@ -94,10 +94,7 @@ mod tests {
             measurement: route.config().measurement.clone(),
             timestamp_ms: 1_700_000_000_000,
             tags: BTreeMap::from([("device_id".to_owned(), device_id.to_owned())]),
-            fields: BTreeMap::from([
-                ("mqtt_retained".to_owned(), TelemetryValue::Boolean(false)),
-                ("temp_c".to_owned(), TelemetryValue::Float(22.5)),
-            ]),
+            fields: BTreeMap::from([("temp_c".to_owned(), TelemetryValue::Float(22.5))]),
             source_topic: topic.to_owned(),
             retained: Some(false),
         }

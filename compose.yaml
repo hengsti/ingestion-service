@@ -31,6 +31,7 @@ services:
       # Optional; passed through from the host environment only when set.
       MQTT_USERNAME:
       MQTT_PASSWORD:
+      MQTT_TLS_CA_PATH:
       MQTT_TOPIC_DLQ: smarthome/_dlq/ingest
       INGEST_ROUTES_FILE: /app/config/routes.json
       INGEST_SINKS_FILE: /app/config/sinks.json

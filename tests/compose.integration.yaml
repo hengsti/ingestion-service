@@ -9,15 +9,21 @@ services:
       EMQX_MQTT__SESSION_EXPIRY_INTERVAL: 1h
       EMQX_MQTT__MAX_INFLIGHT: "16"
       EMQX_MQTT__MAX_MQUEUE_LEN: "1000"
+      EMQX_LISTENERS__SSL__DEFAULT__BIND: "8883"
+      EMQX_LISTENERS__SSL__DEFAULT__SSL_OPTIONS__CERTFILE: /opt/emqx/etc/certs/tls-cert.pem
+      EMQX_LISTENERS__SSL__DEFAULT__SSL_OPTIONS__KEYFILE: /opt/emqx/etc/certs/tls-key.pem
       EMQX_API_KEY__BOOTSTRAP_FILE: /opt/emqx/etc/test-api-key
       EMQX_AUTHENTICATION: '[{mechanism = password_based, backend = built_in_database, user_id_type = username}]'
     ports:
-      - "127.0.0.1:${INGEST_IT_MQTT_PORT:-0}:1883"
+      - "127.0.0.1:${INGEST_IT_MQTT_PORT:-0}:8883"
       - "127.0.0.1:${INGEST_IT_EMQX_API_PORT:-0}:18083"
     volumes:
       - emqx-data:/opt/emqx/data
       - emqx-log:/opt/emqx/log
       - ./fixtures/broker/api-key:/opt/emqx/etc/test-api-key:ro
+      - ./fixtures/broker/tls-ca.pem:/opt/emqx/etc/certs/tls-ca.pem:ro
+      - ./fixtures/broker/tls-cert.pem:/opt/emqx/etc/certs/tls-cert.pem:ro
+      - ./fixtures/broker/tls-key.pem:/opt/emqx/etc/certs/tls-key.pem:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18083/api/v5/status"]
       interval: 2s

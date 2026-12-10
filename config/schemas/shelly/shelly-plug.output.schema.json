@@ -84,9 +84,6 @@
         },
         "temp_c": {
           "type": "number"
-        },
-        "mqtt_retained": {
-          "type": "boolean"
         }
       },
       "required": [
@@ -96,8 +93,7 @@
         "voltage_v",
         "current_a",
         "energy_wh",
-        "temp_c",
-        "mqtt_retained"
+        "temp_c"
       ]
     },
     "source_topic": {
@@ -115,7 +111,6 @@
     "timestamp_ms",
     "tags",
     "fields",
-    "source_topic",
-    "retained"
+    "source_topic"
   ]
 }

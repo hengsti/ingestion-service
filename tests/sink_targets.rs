@@ -117,11 +117,11 @@ async fn synthetic_routes_keep_types_timestamps_and_buckets_on_replay_after_rout
             .await
             .context("persisted output")?;
         let (target, line) = if kind == "samples" {
-            ("example-sensors", "sample,device_id=unit,house=undefined,room=lab active=false,count=7u,label=\"lab\",mqtt_retained=false,temperature=21.5 1700000000123")
+            ("example-sensors", "sample,device_id=unit,house=undefined,room=lab active=false,count=7u,label=\"lab\",temperature=21.5 1700000000123")
         } else {
             (
                 "example-metrics",
-                "health,device_id=unit,house=undefined,room=undefined active=true,code=-2i,mqtt_retained=false 1700000000124",
+                "health,device_id=unit,house=undefined,room=undefined active=true,code=-2i 1700000000124",
             )
         };
         assert_eq!(event.sink_target.as_deref(), Some(target));

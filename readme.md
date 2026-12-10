@@ -1,6 +1,6 @@
 # smarthome-ingest
 
-Performance-focused Rust service for ingesting smart-home telemetry from MQTT, validating and mapping it through a configured route, durably staging each selected output in its own write-ahead log (WAL), and forwarding batches independently to named outputs (InfluxDB v2 today).
+Performance-focused Rust service for ingesting smart-home telemetry from MQTT, validating and mapping it through a configured route, durably staging each selected output in its own write-ahead log (WAL), and forwarding batches independently to named InfluxDB v2, MQTT, Redis Streams, Kafka, or IoTDB table-model outputs.
 
 Deterministically invalid messages are durably quarantined before a supplementary DLQ
 publication on the active input source (MQTT today). Cache-enabled route state is exposed
@@ -16,7 +16,7 @@ through HTTP and Server-Sent Events (SSE), and Prometheus metrics are available 
 - Validates raw JSON and normalized records with schemas loaded from the route bundle.
 - Maps publisher payloads into typed telemetry records and applies configured calculations.
 - Writes each selected output's pre-rendered payload to its independent local WAL; named output instances are configured in `INGEST_SINKS_FILE`.
-- Retries InfluxDB failures without advancing that output's WAL cursor.
+- Retries sink failures without advancing that output's WAL cursor; MQTT waits for PUBACK and Kafka waits for delivery reports.
 - Quarantines deterministic rejection before supplementary DLQ publication; operational
   failures remain unacknowledged for retry instead of being called invalid input.
 - Serves latest state for cache-enabled routes over HTTP and SSE.
@@ -35,7 +35,11 @@ graph LR
     P -->|rejected| QJ[Quarantine journal]
     QJ --> DLQ[Supplementary DLQ publish]
     WAL1 --> F[Independent WAL forwarders]
-    F -->|batched writes| IDB[(Named InfluxDB outputs)]
+    F -->|line protocol batches| IDB[(Named InfluxDB outputs)]
+    F -->|ordered QoS 1, PUBACK-confirmed| OUT[Named MQTT outputs]
+    F -->|bounded XADD| REDIS[(Redis Streams)]
+    F -->|delivery reports| KAFKA[(Kafka topics)]
+    F -->|bounded insertTablet| IOTDB[(IoTDB tables)]
     P --> CACHE[Latest-state cache]
     CACHE --> HTTP[HTTP + SSE API]
     P --> METRICS[Prometheus metrics]
@@ -74,7 +78,9 @@ CACHE_BUFFER=1024
 
 The shipped `config/sinks.json` points to the Compose hostname `influxdb`. For a local
 process, use a local sinks file with the correct InfluxDB URL, organization, token environment
-variable, and per-output `wal_max_bytes`. Routes must declare explicit sink IDs and targets.
+variable, and per-output `wal_max_bytes`. MQTT, Redis, Kafka, and IoTDB outputs can be
+configured in the same file; see [Configuration Reference](docs/configuration.md#named-output-configuration).
+Routes must declare explicit sink IDs and targets.
 
 Run locally:
 
