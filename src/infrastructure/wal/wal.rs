@@ -1159,15 +1159,29 @@ mod tests {
 
     #[tokio::test]
     async fn test_try_append_segment_rotation_produces_multiple_files_on_disk() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        use crate::infrastructure::wal::test_support::TestIoStep;
+
         let dir = tempdir().unwrap();
 
         let (wal, _sub) = Wal::open(opts(dir.path(), 512, 64)).await.unwrap();
-        for i in 0..50 {
+        let delayed = AtomicBool::new(false);
+        *wal.test_io_hook.lock().unwrap() = Some(Arc::new(move |step| {
+            if step == TestIoStep::Write && !delayed.swap(true, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Ok(())
+        }));
+        for i in 0..49 {
             wal.try_append(sample_event(i)).unwrap();
             tokio::task::yield_now().await;
         }
+        wal.append_durable(sample_event(49)).await.unwrap();
         drop(wal);
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
         let segments = list_segments(dir.path()).unwrap();
         assert!(
