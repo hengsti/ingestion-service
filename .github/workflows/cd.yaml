@@ -624,12 +624,51 @@ jobs:
             -f "${RELEASE_DIR}/compose.yaml" \
             -f "${GITHUB_WORKSPACE}/workflow-source/.github/deploy/immutable-image.override.yaml" \
             stop "${SERVICE_NAME}"
+
+          checker_supported=$(docker image inspect "${IMAGE_NAME}@${IMAGE_DIGEST}" \
+            --format '{{ index .Config.Labels "io.github.hengsti.ingestion-service.check-wal-settled" }}')
+          if [[ "${checker_supported}" != "true" ]]; then
+            echo "::error::Candidate image does not support WAL settlement checks; refusing rollback."
+            exit 1
+          fi
+
+          check_container_name="ingest-wal-settlement-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup_settlement_check() {
+            local status=$?
+            trap - EXIT
+            if docker container inspect "${check_container_name}" >/dev/null 2>&1; then
+              if docker rm -f "${check_container_name}" >/dev/null; then
+                :
+              else
+                status=$?
+              fi
+            elif [[ "${status}" -eq 0 ]]; then
+              echo "::error::Could not inspect the candidate settlement container for cleanup."
+              status=1
+            fi
+            exit "${status}"
+          }
+          trap cleanup_settlement_check EXIT
+
           docker compose \
             --project-directory "${DEPLOY_PATH}" \
             --env-file "${RELEASE_DIR}/.env" \
             -f "${RELEASE_DIR}/compose.yaml" \
             -f "${GITHUB_WORKSPACE}/workflow-source/.github/deploy/immutable-image.override.yaml" \
-            run --rm --no-deps "${SERVICE_NAME}" /app/smarthome-ingest --check-wal-settled
+            run --detach --name "${check_container_name}" --no-deps "${SERVICE_NAME}" \
+            /app/smarthome-ingest --check-wal-settled
+          set +e
+          check_exit_code=$(timeout --foreground --signal=TERM --kill-after=10s 120s docker wait "${check_container_name}")
+          wait_status=$?
+          set -e
+          if [[ "${wait_status}" -ne 0 ]]; then
+            echo "::error::Candidate WAL settlement check timed out or could not complete."
+            exit "${wait_status}"
+          fi
+          if [[ "${check_exit_code}" != "0" ]]; then
+            echo "::error::Candidate WAL settlement check failed with exit code ${check_exit_code}."
+            exit 1
+          fi
 
       - name: Restore previous image, configuration, and environment
         if: (failure() || cancelled()) && steps.activate.outputs.updated == 'true' && steps.previous.outputs.bundle != '' && steps.candidate_wal_settlement.outcome == 'success'

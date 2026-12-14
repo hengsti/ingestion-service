@@ -64,6 +64,29 @@ async fn open(dir: &Path, sinks: &[NamedSink]) -> Result<OutputJournals> {
     }
 }
 
+async fn wait_until_offline(root: &Path) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut consecutive_offline_checks = 0;
+    loop {
+        let result = OutputJournals::check_drained(root);
+        if result
+            .as_ref()
+            .is_err_and(|error| format!("{error:#}").contains("may still be active"))
+        {
+            consecutive_offline_checks = 0;
+        } else {
+            consecutive_offline_checks += 1;
+            if consecutive_offline_checks == 2 {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("output journal did not stop before the deadline");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn sample() -> WalEvent {
     WalEvent {
         topic: "fixture/sample".into(),
@@ -189,6 +212,7 @@ async fn refusal_preserves_torn_bytes_and_cursor_then_drained_removal_is_safe() 
     drop(journals);
 
     let root = dir.path().join("outputs");
+    wait_until_offline(&root).await?;
     let log = segment_path(&root.join("a"), 1);
     let mut bytes = fs::read(&log)?;
     bytes.push(0);
@@ -244,6 +268,7 @@ async fn settlement_check_rejects_pending_and_accepts_committed_output() -> Resu
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     drop(journals);
+    wait_until_offline(&root).await?;
 
     let pending =
         OutputJournals::check_drained(&root).expect_err("uncommitted output must block rollback");
@@ -258,6 +283,7 @@ async fn settlement_check_rejects_pending_and_accepts_committed_output() -> Resu
     journals.outputs[0].1.commit(entry.offset_after).await?;
     drop(journals);
 
+    wait_until_offline(&root).await?;
     OutputJournals::check_drained(&root)?;
     Ok(())
 }
@@ -265,16 +291,49 @@ async fn settlement_check_rejects_pending_and_accepts_committed_output() -> Resu
 #[tokio::test]
 async fn settlement_check_rejects_torn_active_segment_as_unknown() -> Result<()> {
     let dir = tempfile::tempdir()?;
+    let root = dir.path().join("outputs");
     drop(open(dir.path(), &[sink("a", 8086)]).await?);
-    let segment = segment_path(&dir.path().join("outputs/a"), 1);
+    wait_until_offline(&root).await?;
+    let segment = segment_path(&root.join("a"), 1);
     let mut bytes = fs::read(&segment)?;
     bytes.push(0);
     fs::write(&segment, &bytes)?;
 
-    let error = OutputJournals::check_drained(&dir.path().join("outputs"))
+    let error = OutputJournals::check_drained(&root)
         .expect_err("torn candidate WAL tail must not prove settlement");
     assert!(format!("{error:#}").contains("unknown"));
     assert_eq!(fs::read(segment)?, bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn settlement_check_rejects_journal_without_segments() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("outputs");
+    drop(open(dir.path(), &[sink("a", 8086)]).await?);
+    wait_until_offline(&root).await?;
+    fs::remove_file(segment_path(&root.join("a"), 1))?;
+
+    let error = OutputJournals::check_drained(&root)
+        .expect_err("journal without segments must not prove settlement");
+    assert!(
+        format!("{error:#}").contains("no WAL segments"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn settlement_check_rejects_gaps_between_segments() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("outputs");
+    drop(open(dir.path(), &[sink("a", 8086)]).await?);
+    wait_until_offline(&root).await?;
+    fs::write(segment_path(&root.join("a"), 3), [])?;
+
+    let error = OutputJournals::check_drained(&root)
+        .expect_err("gapped segments must not prove settlement");
+    assert!(format!("{error:#}").contains("gap between WAL segments"));
     Ok(())
 }
 
@@ -332,6 +391,7 @@ async fn retirement_marker_recovers_a_partially_removed_or_missing_directory() -
         let dir = tempfile::tempdir()?;
         drop(open(dir.path(), &[sink("a", 8086)]).await?);
         let root = dir.path().join("outputs");
+        wait_until_offline(&root).await?;
         let inventory = root.join("sinks.inventory.json");
         let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&inventory)?)?;
         saved["retiring"] = serde_json::json!(["a"]);
@@ -380,7 +440,9 @@ async fn rejects_nested_quarantine_and_nonempty_orphan_journal() -> Result<()> {
 async fn retirement_preserves_unrecognized_files_in_owned_journals() -> Result<()> {
     let dir = tempfile::tempdir()?;
     drop(open(dir.path(), &[sink("a", 8086)]).await?);
-    let unrecognized = dir.path().join("outputs/a/+0000000000000000001.log");
+    let root = dir.path().join("outputs");
+    wait_until_offline(&root).await?;
+    let unrecognized = root.join("a/+0000000000000000001.log");
     fs::write(&unrecognized, b"preserve")?;
     assert!(open(dir.path(), &[sink("b", 9086)]).await.is_err());
     assert_eq!(fs::read(unrecognized)?, b"preserve");

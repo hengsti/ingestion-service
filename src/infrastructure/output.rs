@@ -570,6 +570,17 @@ fn settlement_drained(dir: &Path) -> Result<bool> {
 
 fn drained_with_complete_segments(dir: &Path, require_complete_segments: bool) -> Result<bool> {
     let segments = list_segments(dir)?;
+    if require_complete_segments {
+        if segments.is_empty() {
+            bail!("drained check found no WAL segments");
+        }
+        if segments
+            .windows(2)
+            .any(|pair| pair[0].checked_add(1) != Some(pair[1]))
+        {
+            bail!("drained check found a gap between WAL segments");
+        }
+    }
     let cursor = read_cursor(dir)?;
     if let Some(cursor) = cursor {
         if segments.binary_search(&cursor.segment_id).is_err() {

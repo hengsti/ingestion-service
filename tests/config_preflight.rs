@@ -232,16 +232,30 @@ fn test_check_wal_settled_reports_no_pending_candidate_wal_without_side_effects(
 #[test]
 fn test_cd_rollback_requires_candidate_wal_settlement_success() -> Result<()> {
     let workflow = include_str!("../.github/workflows/cd.yaml");
+    let dockerfile = include_str!("../Dockerfile");
     let stop = workflow
         .find("Stop candidate and prove its output WAL is settled")
         .context("candidate stop step")?;
+    let capability = workflow
+        .find("io.github.hengsti.ingestion-service.check-wal-settled")
+        .context("candidate checker capability gate")?;
     let check = workflow
         .find("--check-wal-settled")
         .context("candidate settlement command")?;
+    let timeout = workflow
+        .find("timeout --foreground --signal=TERM --kill-after=10s 120s docker wait")
+        .context("bounded candidate settlement check")?;
+    let cleanup = workflow
+        .find("docker rm -f \"${check_container_name}\"")
+        .context("candidate settlement container cleanup")?;
     let restore = workflow
         .find("Restore previous image, configuration, and environment")
         .context("previous deployment restore step")?;
-    assert!(stop < check && check < restore);
+    assert!(stop < capability && capability < check && check < timeout);
+    assert!(cleanup < check && cleanup < restore);
+    assert!(workflow[capability..check].contains("!= \"true\""));
+    assert!(dockerfile.contains("io.github.hengsti.ingestion-service.check-wal-settled=\"true\""));
+    assert!(workflow.contains("trap cleanup_settlement_check EXIT"));
     let restore_condition = workflow[restore..]
         .lines()
         .find(|line| line.trim_start().starts_with("if:"))
