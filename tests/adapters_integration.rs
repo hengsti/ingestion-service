@@ -793,6 +793,8 @@ async fn kafka_publishes_prepared_wal_event_and_delivery_key() -> Result<()> {
     );
 
     stop_wal_forwarder(wal, shutdown, forwarder).await?;
+    // librdkafka's destroy waits for every fetched message to be released.
+    drop(message);
     drop(consumer);
     Ok(())
 }
