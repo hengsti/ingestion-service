@@ -233,6 +233,73 @@ async fn refusal_preserves_torn_bytes_and_cursor_then_drained_removal_is_safe() 
 }
 
 #[tokio::test]
+async fn settlement_check_rejects_pending_and_accepts_committed_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("outputs");
+    let sinks = [sink("a", 8086)];
+    let journals = open(dir.path(), &sinks).await?;
+    journals.outputs[0]
+        .0
+        .append_durable(sample())
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    drop(journals);
+
+    let pending =
+        OutputJournals::check_drained(&root).expect_err("uncommitted output must block rollback");
+    assert!(format!("{pending:#}").contains("pending"));
+
+    let mut journals = open(dir.path(), &sinks).await?;
+    let entry = journals.outputs[0]
+        .1
+        .next()
+        .await?
+        .context("pending output")?;
+    journals.outputs[0].1.commit(entry.offset_after).await?;
+    drop(journals);
+
+    OutputJournals::check_drained(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn settlement_check_rejects_torn_active_segment_as_unknown() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    drop(open(dir.path(), &[sink("a", 8086)]).await?);
+    let segment = segment_path(&dir.path().join("outputs/a"), 1);
+    let mut bytes = fs::read(&segment)?;
+    bytes.push(0);
+    fs::write(&segment, &bytes)?;
+
+    let error = OutputJournals::check_drained(&dir.path().join("outputs"))
+        .expect_err("torn candidate WAL tail must not prove settlement");
+    assert!(format!("{error:#}").contains("unknown"));
+    assert_eq!(fs::read(segment)?, bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn settlement_check_rejects_active_or_ambiguous_output_state() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sinks = [sink("a", 8086)];
+    let journals = open(dir.path(), &sinks).await?;
+    let active = OutputJournals::check_drained(&dir.path().join("outputs"))
+        .expect_err("active output must not be declared settled");
+    assert!(format!("{active:#}").contains("active"));
+    drop(journals);
+
+    let root = dir.path().join("ambiguous");
+    fs::create_dir(&root)?;
+    let temporary_inventory = root.join("sinks.inventory.json.tmp");
+    fs::write(&temporary_inventory, b"incomplete")?;
+    let ambiguous = OutputJournals::check_drained(&root)
+        .expect_err("incomplete inventory must not be declared settled");
+    assert!(format!("{ambiguous:#}").contains("unknown"));
+    assert_eq!(fs::read(temporary_inventory)?, b"incomplete");
+    Ok(())
+}
+
+#[tokio::test]
 async fn flat_roots_and_incomplete_inventory_are_rejected_without_recovery() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("outputs");

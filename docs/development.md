@@ -249,18 +249,24 @@ On Windows, from the repository root:
 
 ```powershell
 $env:INGEST_ADAPTERS_PROJECT = "ingest-adapters-local"
-docker compose -f .\tests\compose.adapters.yaml -p $env:INGEST_ADAPTERS_PROJECT up -d --wait
+docker compose -f .\tests\compose.adapters.yaml -p $env:INGEST_ADAPTERS_PROJECT --profile redis --profile kafka --profile iotdb up -d --wait --wait-timeout 240
 cargo test --all-features --locked --test adapters_integration -- --ignored --test-threads=1
 docker compose -f .\tests\compose.adapters.yaml -p $env:INGEST_ADAPTERS_PROJECT down -v --remove-orphans
 ```
 
+Redis, Kafka, and IoTDB are opt-in Compose profiles; omit profiles for services not
+needed by a focused backend test. Each profile has a pinned image and readiness probe.
 Use the same project name for start, tests, and cleanup. The adapters bind only to
 `127.0.0.1`; optional `INGEST_IT_REDIS_PORT`, `INGEST_IT_KAFKA_PORT`, and
 `INGEST_IT_IOTDB_PORT` variables override their host ports. When running tests from a
 container on the same Compose network, set `INGEST_IT_REDIS_HOST=redis`,
 `INGEST_IT_KAFKA_HOST=kafka`, and `INGEST_IT_IOTDB_HOST=iotdb`, and use container ports
-6379, 9092, and 18080 respectively. The tests verify acknowledged
-Redis stream writes, Kafka topic/key/value delivery, and IoTDB table rows. Ordinary
+6379, 9092, and 18080 respectively. The tests read back exact Redis payloads, Kafka
+topic/key/value events, and IoTDB table fields/timestamps. They also verify each output
+WAL cursor and calculate pending framed bytes from the segment lengths and committed
+cursor: outages retain pending bytes without cursor advancement, and successful backend
+confirmation drains them. Compose healthchecks gate startup only; backend reads and WAL
+state provide delivery evidence. Ordinary
 `cargo test` runs skip these container tests. CI runs them in a separate Linux job and preserves
 bounded container logs on failure; failed local runs should retain the test volumes until
 diagnostics are collected.

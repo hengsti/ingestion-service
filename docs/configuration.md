@@ -68,6 +68,22 @@ persistence/expiry/queue settings are correct, journal storage is writable, or t
 has sufficient capacity. Runtime storage preflight and operational evidence are still required.
 This boundary follows the [side-effect-free preflight contract in issue #41](https://github.com/hengsti/ingestion-service/issues/41).
 
+### Candidate output WAL settlement
+
+After stopping a candidate and before restoring an older image, run the candidate image with
+the same runtime environment and WAL mount:
+
+```bash
+docker compose run --rm --no-deps ingest /app/smarthome-ingest --check-wal-settled
+```
+
+The check acquires existing journal locks and reads the output inventory, cursors, and WALs
+without creating or modifying journal data. It succeeds only when every owned output journal
+is recognized and has no pending records. Missing, active, corrupt, or otherwise ambiguous
+state fails closed; a missing output root is treated as no candidate WAL. Success prints
+`No pending candidate WAL; settlement is proven.` This checks output WALs only, not quarantine
+or source acknowledgement.
+
 ### Named output configuration
 
 The runtime requires a version 3 route manifest and a version 1 sinks file. Both are loaded

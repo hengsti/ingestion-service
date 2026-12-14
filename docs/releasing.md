@@ -104,11 +104,15 @@ directory according to the operator's secret-retention policy.
 
 After configuration preflight, CD activates the candidate pair, recreates only
 `ingest`, and waits up to three minutes for `/readyz`. If readiness fails, the
-workflow restores the previous image, Compose/environment pair and previous mount
-selection, then verifies readiness again. It does not copy saved JSON over current
-operator files. It never removes WAL or
-quarantine volumes. Failed deployment logs are bounded and retained as a
-short-lived Actions artifact; environment or config snapshots are never
+workflow stops the candidate and runs `--check-wal-settled` with the candidate image,
+configuration, and output WAL mount before restoring the previous image, Compose/environment
+pair, and mount selection. Restoration proceeds only when the check proves there are no
+pending candidate output records. If records remain or journal state is active or ambiguous,
+automatic rollback is refused and the candidate service remains stopped for recovery under a
+compatible image. An empty or missing output root allows pre-intake rollback. The check does
+not cover quarantine or source acknowledgement. It does not copy saved JSON over current
+operator files or remove WAL/quarantine volumes. Failed deployment logs are bounded and
+retained as a short-lived Actions artifact; environment or config snapshots are never
 included.
 
 Automatic readiness rollback reuses the previous mount's current files. If those
@@ -116,6 +120,30 @@ files now require the newer binary, the previous image may also fail to start.
 Preflight the intended rollback image against the bundle before rollout, or prepare
 a separate, explicitly selected compatible recovery bundle; CD never restores old
 JSON over operator edits to make rollback pass.
+
+For a manual downgrade, use the failed candidate's saved release pair, not
+`.deploy-state/active`: CD updates `active` only after the candidate becomes ready, so
+after a failed activation it still points to the previous successful release. Select
+the candidate key from the failed deployment; if needed, identify it by matching the
+candidate's immutable image digest in that saved `compose.yaml`. Then stop the candidate
+and run the gate before selecting the older image/configuration:
+
+```bash
+set -euo pipefail
+candidate_release_key="<failed candidate release key>"
+candidate_image="<candidate image@sha256:digest>"
+release_dir="$(pwd)/.deploy-state/${candidate_release_key}"
+grep -Fq "${candidate_image}" "${release_dir}/compose.yaml"
+docker compose --project-directory "$(pwd)" --env-file "${release_dir}/.env" \
+  -f "${release_dir}/compose.yaml" stop ingest
+docker compose --project-directory "$(pwd)" --env-file "${release_dir}/.env" \
+  -f "${release_dir}/compose.yaml" run --rm --no-deps ingest \
+  /app/smarthome-ingest --check-wal-settled
+```
+
+Proceed only when the command reports no pending candidate WAL. If settlement is pending
+or unknown, leave the candidate stopped and recover with a compatible image; do not point
+the older binary at the candidate output root or remove its journal data.
 
 Configuration restoration is an explicit operator action: preserve the current
 directory first, copy a chosen saved bundle to a separate runtime directory, select

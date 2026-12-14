@@ -606,8 +606,33 @@ jobs:
               | tail -c 65536 > "${RUNNER_TEMP}/cd-deploy/ingest.log"
           fi
 
-      - name: Restore previous image, configuration, and environment
+      - name: Stop candidate and prove its output WAL is settled
+        id: candidate_wal_settlement
         if: (failure() || cancelled()) && steps.activate.outputs.updated == 'true' && steps.previous.outputs.bundle != ''
+        shell: bash
+        env:
+          RELEASE_DIR: ${{ steps.release.outputs.bundle }}
+          RUNTIME_CONFIG_DIR: ${{ steps.runtime.outputs.config_dir }}
+        run: |
+          export DEPLOY_IMAGE="${IMAGE_NAME}@${IMAGE_DIGEST}"
+          export DEPLOY_CONFIG_DIR="${RUNTIME_CONFIG_DIR}"
+          export INGEST_IMAGE="${IMAGE_NAME}@${IMAGE_DIGEST}"
+          export INGEST_CONFIG_DIR="${RUNTIME_CONFIG_DIR}"
+          docker compose \
+            --project-directory "${DEPLOY_PATH}" \
+            --env-file "${RELEASE_DIR}/.env" \
+            -f "${RELEASE_DIR}/compose.yaml" \
+            -f "${GITHUB_WORKSPACE}/workflow-source/.github/deploy/immutable-image.override.yaml" \
+            stop "${SERVICE_NAME}"
+          docker compose \
+            --project-directory "${DEPLOY_PATH}" \
+            --env-file "${RELEASE_DIR}/.env" \
+            -f "${RELEASE_DIR}/compose.yaml" \
+            -f "${GITHUB_WORKSPACE}/workflow-source/.github/deploy/immutable-image.override.yaml" \
+            run --rm --no-deps "${SERVICE_NAME}" /app/smarthome-ingest --check-wal-settled
+
+      - name: Restore previous image, configuration, and environment
+        if: (failure() || cancelled()) && steps.activate.outputs.updated == 'true' && steps.previous.outputs.bundle != '' && steps.candidate_wal_settlement.outcome == 'success'
         shell: bash
         env:
           PREVIOUS_BUNDLE: ${{ steps.previous.outputs.bundle }}

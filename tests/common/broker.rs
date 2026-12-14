@@ -65,6 +65,9 @@ pub struct Harness {
     mqtt_port: u16,
     api_port: u16,
     api_url: String,
+    mqtt_output_port: Option<u16>,
+    mqtt_output_api_port: Option<u16>,
+    mqtt_output_api_url: Option<String>,
     influx_url: String,
     mirror_url: Option<String>,
     mqtt_output_topic: Option<String>,
@@ -194,6 +197,35 @@ async fn bounded_text(mut response: reqwest::Response) -> Result<String> {
         bytes.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8(bytes)?)
+}
+
+async fn broker_api(http: &reqwest::Client, base_url: &str, path: &str) -> Result<String> {
+    bounded_text(
+        http.get(format!("{base_url}/api/v5{path}"))
+            .basic_auth("ingest-it-api", Some("synthetic-api-secret"))
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await
+}
+
+async fn register_test_mqtt_user(http: &reqwest::Client, base_url: &str) -> Result<()> {
+    let response = http
+        .post(format!(
+            "{base_url}/api/v5/authentication/password_based:built_in_database/users"
+        ))
+        .basic_auth("ingest-it-api", Some("synthetic-api-secret"))
+        .body(json!({"user_id": USER, "password": PASSWORD, "is_superuser": true}).to_string())
+        .header("Content-Type", "application/json")
+        .send()
+        .await?;
+    ensure!(
+        response.status().is_success() || response.status().as_u16() == 409,
+        "create synthetic MQTT user failed: {}",
+        response.status()
+    );
+    Ok(())
 }
 
 /// Reuses the shipped firmware bundle and existing Zigbee fixture, adding only the test oracle.
@@ -383,6 +415,9 @@ impl Harness {
             mqtt_port,
             api_port,
             api_url: format!("http://127.0.0.1:{api_port}"),
+            mqtt_output_port: None,
+            mqtt_output_api_port: None,
+            mqtt_output_api_url: None,
             influx_url: format!("http://127.0.0.1:{influx_port}"),
             mirror_url: None,
             mqtt_output_topic: None,
@@ -427,22 +462,7 @@ impl Harness {
             harness.dir.join("broker-settings.txt"),
             format!("{nodes}\ndurable_sessions {{{durable}\n}}\nmqtt {{{mqtt}\n}}\n"),
         )?;
-        let response = harness
-            .http
-            .post(format!(
-                "{}/api/v5/authentication/password_based:built_in_database/users",
-                harness.api_url
-            ))
-            .basic_auth("ingest-it-api", Some("synthetic-api-secret"))
-            .body(json!({"user_id": USER, "password": PASSWORD, "is_superuser": true}).to_string())
-            .header("Content-Type", "application/json")
-            .send()
-            .await?;
-        ensure!(
-            response.status().is_success() || response.status().as_u16() == 409,
-            "create synthetic MQTT user failed: {}",
-            response.status()
-        );
+        register_test_mqtt_user(&harness.http, &harness.api_url).await?;
         harness
             .http
             .get(format!("{}/health", harness.influx_url))
@@ -455,6 +475,24 @@ impl Harness {
     /// Configures the history route to publish canonical JSON to a separate MQTT topic.
     pub fn use_mqtt_output(&mut self, topic: String) {
         self.mqtt_output_topic = Some(topic);
+    }
+
+    /// Configures MQTT output against the isolated second broker.
+    ///
+    /// # Errors
+    /// Returns an error if the second broker is unavailable or cannot create its synthetic user.
+    pub async fn use_mqtt_output_on_second_broker(&mut self, topic: String) -> Result<()> {
+        let output_port = service_port(&self.project, "emqx-output", "8883")?;
+        let output_api_port = service_port(&self.project, "emqx-output", "18083")?;
+        let output_api_url = format!("http://127.0.0.1:{output_api_port}");
+        let nodes = broker_api(&self.http, &output_api_url, "/nodes").await?;
+        ensure!(nodes.contains("6.3.1"), "unexpected output EMQX version");
+        register_test_mqtt_user(&self.http, &output_api_url).await?;
+        self.mqtt_output_port = Some(output_port);
+        self.mqtt_output_api_port = Some(output_api_port);
+        self.mqtt_output_api_url = Some(output_api_url);
+        self.mqtt_output_topic = Some(topic);
+        Ok(())
     }
 
     /// Starts the compiled debug test binary with disposable journal directories.
@@ -492,7 +530,7 @@ impl Harness {
                         "id": "history",
                         "type": "mqtt",
                         "host": "127.0.0.1",
-                        "port": self.mqtt_port,
+                        "port": self.mqtt_output_port.unwrap_or(self.mqtt_port),
                         "client_id": format!("{}-output", self.client_id),
                         "username_env": "MQTT_USERNAME",
                         "password_env": "MQTT_PASSWORD",
@@ -758,7 +796,10 @@ impl Harness {
     /// Returns an error on MQTT failure or bounded subscription timeout.
     pub async fn subscribe_output(&mut self, topic: &str) -> Result<MqttOutputSubscriber> {
         let client_id = format!("it-output-subscriber-{}", self.client_id);
-        let mut options = mqtt_test_options(client_id.clone(), self.mqtt_port);
+        let mut options = mqtt_test_options(
+            client_id.clone(),
+            self.mqtt_output_port.unwrap_or(self.mqtt_port),
+        );
         options.set_clean_session(false);
         let (client, mut eventloop) = AsyncClient::new(options, 4);
         client.subscribe(topic, QoS::AtLeastOnce).await?;
@@ -1068,15 +1109,7 @@ impl Harness {
     /// # Errors
     /// Returns an error on HTTP failure or oversized response.
     pub async fn api(&self, path: &str) -> Result<String> {
-        bounded_text(
-            self.http
-                .get(format!("{}/api/v5{path}", self.api_url))
-                .basic_auth("ingest-it-api", Some("synthetic-api-secret"))
-                .send()
-                .await?
-                .error_for_status()?,
-        )
-        .await
+        broker_api(&self.http, &self.api_url, path).await
     }
 
     /// Waits until the forwarder has durably committed the expected number of entries.
@@ -1198,6 +1231,46 @@ impl Harness {
     /// Returns an error if Compose cannot stop the broker.
     pub fn stop_broker(&self) -> Result<()> {
         compose(&self.project, &["stop", "emqx"])?;
+        Ok(())
+    }
+
+    /// Stops only the isolated MQTT output broker.
+    ///
+    /// # Errors
+    /// Returns an error if Compose cannot stop the broker.
+    pub fn stop_output_broker(&self) -> Result<()> {
+        compose(&self.project, &["stop", "emqx-output"])?;
+        Ok(())
+    }
+
+    /// Restarts the MQTT output broker without changing its test identity or ports.
+    ///
+    /// # Errors
+    /// Returns an error if Compose restart or health verification fails.
+    pub fn restart_output_broker(&self) -> Result<()> {
+        let output_port = self
+            .mqtt_output_port
+            .context("configured output broker port")?;
+        let output_api_port = self
+            .mqtt_output_api_port
+            .context("configured output broker API port")?;
+        let mut command = compose_command(&self.project)?;
+        command
+            .env("INGEST_IT_MQTT_OUTPUT_PORT", output_port.to_string())
+            .env(
+                "INGEST_IT_EMQX_OUTPUT_API_PORT",
+                output_api_port.to_string(),
+            )
+            .args([
+                "up",
+                "-d",
+                "--force-recreate",
+                "--wait",
+                "--wait-timeout",
+                "120",
+                "emqx-output",
+            ]);
+        run_command(command)?;
         Ok(())
     }
 
@@ -1413,7 +1486,22 @@ impl Harness {
             .error_for_status()?;
         if let Some(client_id) = &self.output_subscriber_id {
             self.http
-                .delete(format!("{}/api/v5/clients/{client_id}", self.api_url))
+                .delete(format!(
+                    "{}/api/v5/clients/{client_id}",
+                    self.mqtt_output_api_url.as_deref().unwrap_or(&self.api_url)
+                ))
+                .basic_auth("ingest-it-api", Some("synthetic-api-secret"))
+                .send()
+                .await?
+                .error_for_status()?;
+        }
+        if self.mqtt_output_topic.is_some() {
+            self.http
+                .delete(format!(
+                    "{}/api/v5/clients/{}-output",
+                    self.mqtt_output_api_url.as_deref().unwrap_or(&self.api_url),
+                    self.client_id
+                ))
                 .basic_auth("ingest-it-api", Some("synthetic-api-secret"))
                 .send()
                 .await?

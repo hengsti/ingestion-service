@@ -137,7 +137,7 @@ jobs:
 
       - name: Start adapter services
         if: steps.adapters.outputs.available == 'true'
-        run: docker compose -f ./tests/compose.adapters.yaml -p "$INGEST_ADAPTERS_PROJECT" up -d --wait --wait-timeout 240
+        run: docker compose -f ./tests/compose.adapters.yaml -p "$INGEST_ADAPTERS_PROJECT" --profile redis --profile kafka --profile iotdb up -d --wait --wait-timeout 240
 
       - name: Run real-container adapter tests
         if: steps.adapters.outputs.available == 'true'

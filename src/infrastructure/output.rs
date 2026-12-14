@@ -36,6 +36,107 @@ pub struct OutputJournals {
 }
 
 impl OutputJournals {
+    /// Verifies that every output journal is stopped, recognized, and fully committed.
+    ///
+    /// This check does not create, recover, or modify journal files.
+    ///
+    /// # Errors
+    /// Returns an error when journal ownership, layout, inventory, or committed state
+    /// cannot be proven safe, or when any output record remains pending.
+    pub fn check_drained(root: &Path) -> Result<()> {
+        let root = prospective_directory(root)?;
+        if metadata(&root)?.is_none() {
+            return Ok(());
+        }
+
+        let mut entries = fs::read_dir(&root)?;
+        match entries.next() {
+            None => return Ok(()),
+            Some(entry) => {
+                entry?;
+            }
+        }
+
+        let _root_lock = lock_existing_journal(&root.join(ROOT_LOCK)).context(
+            "candidate output root may still be active or unreadable; settlement is unknown",
+        )?;
+        let inventory_path = root.join(INVENTORY);
+        if metadata(&inventory_path)?.is_none() {
+            bail!("candidate output WAL settlement is unknown: output inventory is missing");
+        }
+        let inventory = read_inventory(&inventory_path)
+            .context("candidate output WAL settlement is unknown: inventory is unreadable")?;
+        if inventory.owners.is_empty() || !inventory.retiring.is_empty() {
+            bail!("candidate output WAL settlement is unknown: inventory is incomplete");
+        }
+
+        let mut dirs = BTreeSet::new();
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF-8 entry in output root"))?;
+            let kind = entry.file_type()?;
+            if kind.is_file() {
+                if name == INVENTORY_TMP {
+                    bail!("candidate output WAL settlement is unknown: inventory update is incomplete");
+                }
+                if matches!(name.as_str(), ROOT_LOCK | INVENTORY)
+                    || MQTT_SUBSCRIPTIONS.contains(&name.as_str())
+                {
+                    continue;
+                }
+                if parse_segment_id(&name).is_some()
+                    || matches!(name.as_str(), "commit.cursor" | "commit.cursor.tmp")
+                {
+                    bail!("candidate output WAL settlement is unknown: legacy flat journal found");
+                }
+                bail!("candidate output WAL settlement is unknown: unexpected output root entry");
+            }
+            if !kind.is_dir() || !valid_sink_id(&name) {
+                bail!(
+                    "candidate output WAL settlement is unknown: invalid output journal directory"
+                );
+            }
+            dirs.insert(name);
+        }
+
+        let mut journal_locks = Vec::with_capacity(inventory.owners.len());
+        for id in inventory.owners.keys() {
+            if !dirs.contains(id) {
+                bail!(
+                    "candidate output WAL settlement is unknown: owned journal '{id}' is missing"
+                );
+            }
+            let dir = root.join(id);
+            let files = journal_files(&dir).with_context(|| {
+                format!("candidate output WAL settlement is unknown for journal '{id}'")
+            })?;
+            if files.iter().any(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.ends_with(".tmp") || name.starts_with(".journal-probe-")
+                    })
+            }) {
+                bail!("candidate output WAL settlement is unknown: journal '{id}' has incomplete metadata");
+            }
+            let lock = lock_existing_journal(&dir.join(ROOT_LOCK))
+                .with_context(|| format!("candidate output journal '{id}' may still be active"))?;
+            if !settlement_drained(&dir).with_context(|| {
+                format!("candidate output WAL settlement is unknown for journal '{id}'")
+            })? {
+                bail!("candidate output WAL '{id}' has pending records");
+            }
+            journal_locks.push(lock);
+        }
+        if dirs.iter().any(|id| !inventory.owners.contains_key(id)) {
+            bail!("candidate output WAL settlement is unknown: unowned output journal found");
+        }
+        Ok(())
+    }
+
     /// Validates replay ownership under the root lock and then starts the WAL writers.
     ///
     /// # Errors
@@ -442,7 +543,32 @@ fn journal_files(dir: &Path) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+fn lock_existing_journal(path: &Path) -> Result<File> {
+    if !metadata(path)?.is_some_and(|info| info.is_file()) {
+        bail!(
+            "journal lock is missing or is not a regular file: {}",
+            path.display()
+        );
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening existing journal lock {}", path.display()))?;
+    fs4::FileExt::try_lock(&lock)
+        .with_context(|| format!("acquiring exclusive journal lock {}", path.display()))?;
+    Ok(lock)
+}
+
 fn drained(dir: &Path) -> Result<bool> {
+    drained_with_complete_segments(dir, false)
+}
+
+fn settlement_drained(dir: &Path) -> Result<bool> {
+    drained_with_complete_segments(dir, true)
+}
+
+fn drained_with_complete_segments(dir: &Path, require_complete_segments: bool) -> Result<bool> {
     let segments = list_segments(dir)?;
     let cursor = read_cursor(dir)?;
     if let Some(cursor) = cursor {
@@ -457,8 +583,10 @@ fn drained(dir: &Path) -> Result<bool> {
         }
         let path = segment_path(dir, *id);
         let tail = last_valid_offset(&path)?;
-        if index + 1 < segments.len() && tail != fs::metadata(&path)?.len() {
-            bail!("drained check found a torn sealed segment");
+        if (require_complete_segments || index + 1 < segments.len())
+            && tail != fs::metadata(&path)?.len()
+        {
+            bail!("drained check found an incomplete WAL segment");
         }
         let committed = cursor
             .filter(|pos| *id == pos.segment_id)
