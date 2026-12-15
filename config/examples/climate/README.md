@@ -49,4 +49,4 @@ variables are `INPUT_SOURCE`, `MQTT_HOST`, `MQTT_PORT`, `MQTT_CLIENT_ID`,
 `BATCH_SIZE`, `FLUSH_INTERVAL_MS`, `WAL_DIR`, `QUARANTINE_DIR`,
 `QUARANTINE_MAX_BYTES`, `METRICS_BIND`,
 `CACHE_TTL_MS`, `CACHE_BIND`, and `CACHE_BUFFER`. Optional variables and defaults
-are listed in the [configuration reference](../../../docs/configuration.md).
+are listed in the [configuration reference](../../../docs/reference/configuration.md).

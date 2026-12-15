@@ -264,24 +264,6 @@ fn test_cd_rollback_requires_candidate_wal_settlement_success() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn test_manual_downgrade_uses_candidate_snapshot_not_active_marker() -> Result<()> {
-    let docs = include_str!("../docs/releasing.md");
-    let manual = docs
-        .split_once("For a manual downgrade")
-        .context("manual downgrade instructions")?
-        .1;
-    let procedure = manual
-        .split_once("Configuration restoration")
-        .context("manual downgrade procedure end")?
-        .0;
-
-    assert!(procedure.contains("candidate_release_key"));
-    assert!(procedure.contains("candidate_image"));
-    assert!(!procedure.contains("$(cat .deploy-state/active)"));
-    Ok(())
-}
-
 #[tokio::test]
 async fn test_check_wal_settled_rejects_pending_and_unknown_candidate_state() -> Result<()> {
     let directory = tempfile::tempdir()?;

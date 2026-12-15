@@ -16,4 +16,4 @@ example/health/unit {"code":-2,"active":true,"time":1700000000124}
 
 Each route's explicit output target is frozen into new WAL records, independently of later
 route edits. There is no fallback bucket. See
-[named-output migration instructions](../../../docs/wal-and-reliability.md#single-output-to-named-output-migration).
+[single-output upgrade](../../../docs/explanation/reliability.md#upgrading-from-a-single-output-version).

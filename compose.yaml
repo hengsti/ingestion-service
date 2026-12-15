@@ -1,4 +1,4 @@
-# Env contract: docs/configuration.md (checked against src/config.rs in CI).
+# Env contract: docs/reference/configuration.md (checked against src/config.rs in CI).
 # The project environment supplies interpolation values. Sink credentials come from env_file.
 services:
   ingest:

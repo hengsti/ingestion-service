@@ -3,7 +3,7 @@
 This synthetic bundle uses JSON only. Set `INGEST_ROUTES_FILE` to this directory's
 `routes.json` and run the binary with the normal runtime environment and `--check-config`.
 It validates offline and does not create journals or connect to MQTT/InfluxDB.
-See the [environment reference](../../../docs/configuration.md).
+See the [environment reference](../../../docs/reference/configuration.md).
 
 The manifest explicitly selects two family files. `routes/climate.json` lists two
 bindings sharing one mapping, with explicit targets `example-sensors` and
@@ -28,4 +28,4 @@ at receipt. Bucket existence and permissions are not checked offline.
 
 There are no mapping overrides, recursive includes or automatic file discovery.
 For the breaking migration and rollback constraints, see
-[v3 migration guidance](../../../docs/messages-and-routing.md#breaking-migration-to-v3).
+[single-output upgrade](../../../docs/explanation/reliability.md#upgrading-from-a-single-output-version).

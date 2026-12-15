@@ -217,7 +217,7 @@ Release build: `cargo build --release --locked`. Container build:
   use `CompiledRoute::metric_label()` for updates so IDs remain shared and exporter-safe.
 - `WAL_DIR` is the output-journal root; each sink's `wal_max_bytes` is configured in the
   sinks file. `WAL_MAX_BYTES`, `OUTPUT_SINK`, and global `INFLUX_*` settings are rejected.
-- Change `src\config.rs`, `compose.yaml`, and `docs\configuration.md` together when
+- Change `src\config.rs`, `compose.yaml`, and `docs\reference\configuration.md` together when
   changing the environment contract. CI renders Compose and checks its environment
   keys against the code; update that check when the contract requires it.
 - The Docker healthcheck targets port 8085 and `/healthz`; keep `CACHE_BIND` compatible.
@@ -237,9 +237,13 @@ Release build: `cargo build --release --locked`. Container build:
 
 | Need | Reference |
 | --- | --- |
-| Overview and documentation index | `README.md`, `docs\README.md` |
-| Runtime design and extension recipes | `docs\architecture.md`, `docs\development.md` |
-| Environment contract and local startup | `docs\configuration.md`, `docs\tutorial.md` |
-| Publisher payloads, HTTP/SSE, metrics | `docs\messages-and-routing.md`, `docs\http-and-metrics.md` |
-| Durability, replay, recovery | `docs\wal-and-reliability.md` |
-| Containers, operation, releases | `docs\operations.md`, `docs\releasing.md` |
+| Overview and documentation index | `readme.md`, `docs\README.md` |
+| Runtime design, contributor recipes, container tests | `docs\explanation\architecture.md`, `docs\development.md` |
+| Environment, sinks file, CLI flags, local quick start | `docs\reference\configuration.md`, `docs\getting-started.md` |
+| Route files, calculations, HTTP/SSE, metrics, payloads | `docs\reference\routes.md`, `docs\reference\calculations.md`, `docs\reference\http-and-metrics.md` |
+| Durability, sizing, broker session, migration | `docs\explanation\reliability.md` |
+| Operator tasks and troubleshooting | `docs\how-to\` |
+| CD workflow and releases | `docs\development.md#ci-and-releases`, `.github\workflows\cd.yaml` |
+
+Docs are written for smart-home admins first: short pages, tables over prose, and every
+claim (error strings, metric labels, defaults) checked against the code.
