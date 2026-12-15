@@ -107,9 +107,6 @@
         },
         "device_0x00124b0038a8eae2_network_address_changes": {
           "$ref": "#/definitions/count"
-        },
-        "mqtt_retained": {
-          "type": "boolean"
         }
       },
       "required": [
@@ -124,8 +121,7 @@
         "mqtt_connected",
         "mqtt_queued",
         "mqtt_published",
-        "mqtt_received",
-        "mqtt_retained"
+        "mqtt_received"
       ]
     },
     "source_topic": {
@@ -143,8 +139,7 @@
     "timestamp_ms",
     "tags",
     "fields",
-    "source_topic",
-    "retained"
+    "source_topic"
   ],
   "definitions": {
     "nonnegative_number": {

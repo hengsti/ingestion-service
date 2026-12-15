@@ -1,0 +1,36 @@
+{
+  "routes": [
+    {
+      "id": "example-health",
+      "topic": "example/health/+",
+      "outputs": [
+        {
+          "sink": "history",
+          "target": "example-metrics"
+        }
+      ]
+    }
+  ],
+  "mapping": {
+    "schema": "schema.json",
+    "device_id": {
+      "topic_segment": 2
+    },
+    "measurement": "health",
+    "fields": {
+      "code": {
+        "pointer": "/code",
+        "type": "integer"
+      },
+      "active": {
+        "pointer": "/active",
+        "type": "boolean"
+      }
+    },
+    "timestamp": {
+      "source": "payload",
+      "pointer": "/time",
+      "format": "epoch_ms"
+    }
+  }
+}

@@ -3,12 +3,22 @@
     {
       "id": "shelly-plug-907069671340",
       "topic": "shellyplugmg3-907069671340/status/switch:0",
-      "sink_target": "sensors"
+      "outputs": [
+        {
+          "sink": "history",
+          "target": "sensors"
+        }
+      ]
     },
     {
       "id": "shelly-plug-90706968bf88",
       "topic": "shellyplugmg3-90706968bf88/status/switch:0",
-      "sink_target": "sensors"
+      "outputs": [
+        {
+          "sink": "history",
+          "target": "sensors"
+        }
+      ]
     }
   ],
   "mapping": {
@@ -57,7 +67,10 @@
     "timestamp": {
       "source": "received_at"
     },
-    "calculations": ["apparent_power", "estimated_power_factor"],
+    "calculations": [
+      "apparent_power",
+      "estimated_power_factor"
+    ],
     "cache": false
   }
 }

@@ -498,7 +498,7 @@ mod tests {
                 ("pressure_hpa".to_owned(), TelemetryValue::Float(1013.25)),
             ]),
             source_topic: "test/topic".to_owned(),
-            retained: false,
+            retained: Some(false),
         }
     }
 
@@ -683,7 +683,7 @@ mod tests {
         ] {
             let record = registry.apply(input)?;
             let mut encoded = String::new();
-            InfluxEncoder.encode(&record, &mut encoded);
+            InfluxEncoder.encode(&record, &mut encoded)?;
             assert!(encoded.len() <= InfluxEncoder.encoded_size_upper_bound(&record));
             assert!(!encoded.contains("NaN") && !encoded.contains("inf"));
         }
@@ -878,7 +878,7 @@ mod tests {
                 .insert("rel_hum_perc".to_owned(), TelemetryValue::Float(humidity));
             let record = registry.apply(record)?;
             let mut encoded = String::new();
-            InfluxEncoder.encode(&record, &mut encoded);
+            InfluxEncoder.encode(&record, &mut encoded)?;
             assert!(encoded.len() <= InfluxEncoder.encoded_size_upper_bound(&record));
             assert!(!encoded.contains("NaN") && !encoded.contains("inf"));
         }

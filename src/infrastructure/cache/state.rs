@@ -166,7 +166,7 @@ mod tests {
                 ("temp_c".to_owned(), TelemetryValue::Float(20.0)),
             ]),
             source_topic: "home/device/sensor".to_owned(),
-            retained: false,
+            retained: Some(false),
         }
     }
 

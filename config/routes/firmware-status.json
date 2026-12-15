@@ -3,7 +3,12 @@
     {
       "id": "firmware-status",
       "topic": "smarthome/+/status",
-      "sink_target": "sensors"
+      "outputs": [
+        {
+          "sink": "history",
+          "target": "sensors"
+        }
+      ]
     }
   ],
   "mapping": {

@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::infrastructure::wal::codec;
 
-pub(super) fn validate_committed_offset(path: &Path, offset: u64) -> Result<()> {
+pub(crate) fn validate_committed_offset(path: &Path, offset: u64) -> Result<()> {
     let file = OpenOptions::new()
         .read(true)
         .open(path)

@@ -162,11 +162,7 @@ async fn test_pipeline_outcome_output_stored_for_configured_firmware_sensor() ->
         .expect("configured route should persist to WAL");
     assert!(event.payload.starts_with("bme680,"), "{}", event.payload);
     assert!(event.payload.contains("altitude_m="), "{}", event.payload);
-    assert!(
-        event.payload.contains("mqtt_retained=true"),
-        "{}",
-        event.payload
-    );
+    assert!(!event.payload.contains("mqtt_retained"));
     assert!(
         event.payload.ends_with(" 1700000000000"),
         "{}",
@@ -231,7 +227,7 @@ fn synthetic_zigbee_routes(
                 "properties": {
                     "fields": {
                         "type": "object",
-                        "required": ["battery_pct", "heat_index_c", "mqtt_retained"]
+                        "required": ["battery_pct", "heat_index_c"]
                     }
                 }
             }),
@@ -277,7 +273,7 @@ fn synthetic_zigbee_routes(
             "properties": {
                 "fields": {
                     "type": "object",
-                    "required": ["dew_point_c", "mqtt_retained", "online"]
+                    "required": ["dew_point_c", "online"]
                 }
             }
             }),
@@ -312,16 +308,15 @@ fn synthetic_zigbee_routes(
         direct["tags"]["room"]["topic_segment"] = json!(1);
         routes.push(direct);
     }
+    for route in &mut routes {
+        route["outputs"] = json!([{"sink": "history", "target": "test_bucket"}]);
+    }
     let bundle: RouteBundle = serde_json::from_value(json!({
-        "version": 1,
+        "version": 3,
         "schema_resources": {},
         "routes": routes
     }))?;
-    Ok(Arc::new(RouteSet::compile(
-        bundle,
-        "zigbee/dlq",
-        "test_bucket",
-    )?))
+    Ok(Arc::new(common::compile_routes(bundle, "zigbee/dlq")?))
 }
 
 #[tokio::test]
@@ -377,11 +372,7 @@ async fn arbitrary_topic_uses_configured_mapping_calculation_and_output_schema()
             "{}",
             event.payload
         );
-        assert!(
-            event.payload.contains("mqtt_retained=true"),
-            "{}",
-            event.payload
-        );
+        assert!(!event.payload.contains("mqtt_retained"));
         assert!(
             event.payload.ends_with(" 1700000000456"),
             "{}",
@@ -537,16 +528,16 @@ async fn oversized_encoded_output_is_rejected_before_cache_update() -> Result<()
             1024 * 1024
         }
 
-        fn encode(&self, _record: &TelemetryRecord, out: &mut String) {
+        fn encode(&self, _record: &TelemetryRecord, out: &mut String) -> Result<()> {
             self.0.store(true, Ordering::Relaxed);
             out.push_str(&"x".repeat(1024 * 1024));
+            Ok(())
         }
     }
 
-    let routes = Arc::new(RouteSet::compile(
+    let routes = Arc::new(common::compile_routes(
         routes::load("config/routes.json")?,
         "smarthome/_dlq/ingest",
-        "test_bucket",
     )?);
     let called = Arc::new(AtomicBool::new(false));
     let encoder = Arc::new(OversizedEncoder(called.clone()));

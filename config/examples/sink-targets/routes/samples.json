@@ -1,0 +1,44 @@
+{
+  "routes": [
+    {
+      "id": "example-samples",
+      "topic": "example/samples/+",
+      "outputs": [
+        {
+          "sink": "history",
+          "target": "example-sensors"
+        }
+      ]
+    }
+  ],
+  "mapping": {
+    "schema": "schema.json",
+    "device_id": {
+      "topic_segment": 2
+    },
+    "measurement": "sample",
+    "fields": {
+      "temperature": {
+        "pointer": "/temperature",
+        "type": "float"
+      },
+      "count": {
+        "pointer": "/count",
+        "type": "unsigned"
+      },
+      "active": {
+        "pointer": "/active",
+        "type": "boolean"
+      },
+      "label": {
+        "pointer": "/label",
+        "type": "string"
+      }
+    },
+    "timestamp": {
+      "source": "payload",
+      "pointer": "/time",
+      "format": "epoch_ms"
+    }
+  }
+}

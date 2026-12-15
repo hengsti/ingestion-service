@@ -1,0 +1,17 @@
+{
+  "routes": [
+    {
+      "id": "sample",
+      "topic": "example/sample",
+      "outputs": [{"sink":"history","target":"sample"},{"sink":"events","target":"sample"}]
+    }
+  ],
+  "mapping": {
+    "schema": "schema.json",
+    "device_id": "sample",
+    "measurement": "sample",
+    "fields": {"reading":{"pointer":"/reading","type":"integer"}},
+    "timestamp": {"source":"received_at"},
+    "cache": true
+  }
+}

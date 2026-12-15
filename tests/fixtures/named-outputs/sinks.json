@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "sinks": [
+    {"id":"history","type":"influx","url":"http://localhost:8086","org":"demo","token_env":"HISTORY_TOKEN","wal_max_bytes":67108864},
+    {"id":"events","type":"influx","url":"http://localhost:9086","org":"demo","token_env":"EVENTS_TOKEN","wal_max_bytes":67108864}
+  ]
+}

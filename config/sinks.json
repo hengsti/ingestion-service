@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "sinks": [
+    {
+      "id": "history",
+      "type": "influx",
+      "url": "http://influxdb:8086",
+      "org": "smarthome",
+      "token_env": "INGEST_HISTORY_TOKEN",
+      "wal_max_bytes": 536870912
+    }
+  ]
+}

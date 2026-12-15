@@ -3,7 +3,12 @@
     {
       "id": "zigbee2mqtt-bridge-health",
       "topic": "zigbee2mqtt/bridge/health",
-      "sink_target": "metrics"
+      "outputs": [
+        {
+          "sink": "history",
+          "target": "metrics"
+        }
+      ]
     }
   ],
   "mapping": {

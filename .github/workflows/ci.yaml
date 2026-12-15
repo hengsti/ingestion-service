@@ -94,6 +94,78 @@ jobs:
         if: failure() && steps.broker.outputs.available == 'true'
         run: docker compose -f ./tests/compose.integration.yaml -p "$INGEST_IT_PROJECT" down --remove-orphans
 
+  adapter-integration:
+    name: Isolated Redis, Kafka, and IoTDB integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      INGEST_ADAPTERS_PROJECT: ingest-adapters-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+
+      - name: Detect adapter integration harness
+        id: adapters
+        shell: bash
+        env:
+          VALIDATED_REVISION: ${{ inputs.revision }}
+        run: |
+          if [[ -f tests/compose.adapters.yaml && -f tests/adapters_integration.rs ]]; then
+            echo "available=true" >> "${GITHUB_OUTPUT}"
+          elif [[ -n "${VALIDATED_REVISION}" && "${VALIDATED_REVISION}" != "${GITHUB_SHA}" \
+            && ! -e tests/compose.adapters.yaml && ! -e tests/adapters_integration.rs ]]; then
+            echo "::notice::Historical revision predates the output-adapter integration harness."
+            echo "available=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::error::Output-adapter integration harness is incomplete or missing."
+            exit 1
+          fi
+
+      - name: Install Rust 1.87.0
+        if: steps.adapters.outputs.available == 'true'
+        uses: dtolnay/rust-toolchain@1.87.0
+
+      - name: Cache cargo
+        if: steps.adapters.outputs.available == 'true'
+        uses: Swatinem/rust-cache@v2.8.1
+
+      - name: Render isolated Compose stack
+        if: steps.adapters.outputs.available == 'true'
+        run: docker compose -f ./tests/compose.adapters.yaml -p "$INGEST_ADAPTERS_PROJECT" config --quiet
+
+      - name: Start adapter services
+        if: steps.adapters.outputs.available == 'true'
+        run: docker compose -f ./tests/compose.adapters.yaml -p "$INGEST_ADAPTERS_PROJECT" --profile redis --profile kafka --profile iotdb up -d --wait --wait-timeout 240
+
+      - name: Run real-container adapter tests
+        if: steps.adapters.outputs.available == 'true'
+        run: cargo test --all-features --locked --test adapters_integration -- --ignored --test-threads=1
+
+      - name: Collect bounded container logs
+        if: failure() && steps.adapters.outputs.available == 'true'
+        run: |
+          mkdir -p target/adapter-integration
+          docker compose -f ./tests/compose.adapters.yaml -p "$INGEST_ADAPTERS_PROJECT" logs --no-color --tail 100 \
+            | tail -c 65536 > target/adapter-integration/compose.log
+
+      - name: Preserve adapter integration evidence
+        if: always() && steps.adapters.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: adapter-integration-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/adapter-integration/
+          retention-days: 7
+
+      - name: Remove successful adapter stack
+        if: success() && steps.adapters.outputs.available == 'true'
+        run: docker compose -f ./tests/compose.adapters.yaml -p "$INGEST_ADAPTERS_PROJECT" down -v --remove-orphans
+
+      - name: Stop failed adapter stack without deleting its volumes
+        if: failure() && steps.adapters.outputs.available == 'true'
+        run: docker compose -f ./tests/compose.adapters.yaml -p "$INGEST_ADAPTERS_PROJECT" down --remove-orphans
+
   test:
     name: Test Rust project
     runs-on: ubuntu-latest
@@ -118,6 +190,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
+      - name: Build default feature set
+        run: cargo build --locked
+
+      - name: Test Kafka-disabled configuration
+        run: cargo test --locked --lib config::sinks::tests::sink_file_accepts_redis_kafka_and_iotdb_configs
+
       - name: Run tests
         run: cargo test --all-features --locked
 
@@ -134,6 +212,8 @@ jobs:
       MQTT_PORT: "1883"
       MQTT_TOPIC_DLQ: smarthome/_dlq/ci
       INGEST_ROUTES_FILE: /app/config/routes.json
+      INGEST_OUTPUT_VOLUME: ingest-ci-output
+      # Historical revisions under workflow_call still render their original Compose contract.
       INFLUX_URL: http://ci:8086
       INFLUX_ORG: ci
       INFLUX_BUCKET: ci
@@ -147,16 +227,37 @@ jobs:
         with:
           ref: ${{ inputs.revision || github.sha }}
 
+      - name: Prepare synthetic sink credentials
+        shell: bash
+        run: |
+          if grep -Fq '${INGEST_SINK_ENV_FILE:' compose.yaml; then
+            sink_env=$(mktemp "${RUNNER_TEMP}/ingest-sink-ci.XXXXXX")
+            jq -r '.sinks[].token_env | select(test("^[A-Za-z_][A-Za-z0-9_]*$")) + "=synthetic-compose-ci-token"' config/sinks.json > "$sink_env"
+            echo "INGEST_SINK_ENV_FILE=$sink_env" >> "$GITHUB_ENV"
+          fi
+
       - name: Render compose.yaml
         run: docker compose -f compose.yaml config --quiet
 
       - name: Check env contract against src/config.rs
         shell: bash
         run: |
-          compose_keys=$(docker compose -f compose.yaml config --format json \
-            | jq -r '.services.ingest.environment | keys[]' | sort -u)
+          compose_environment=$(docker compose -f compose.yaml config --format json \
+            | jq -c '.services.ingest.environment')
+          compose_keys=$(jq -r 'keys[]' <<< "$compose_environment" | sort -u)
           code_keys=$(grep -oE 'env_var\("[A-Z_]+"\)' src/config.rs \
             | sed -E 's/env_var\("([A-Z_]+)"\)/\1/' | sort -u)
+          if [[ -n "${INGEST_SINK_ENV_FILE:-}" ]]; then
+            # Referenced credentials must be present in the service, including one-off preflight.
+            jq -e --slurpfile sinks config/sinks.json \
+              'all($sinks[0].sinks[].token_env; test("^[A-Za-z_][A-Za-z0-9_]*$"))' \
+              <<< "$compose_environment" >/dev/null
+            while IFS= read -r name; do
+              jq -e --arg name "$name" '.[$name] == "synthetic-compose-ci-token"' \
+                <<< "$compose_environment" >/dev/null
+            done < <(jq -r '.sinks[].token_env' config/sinks.json)
+            code_keys=$(printf '%s\n' "$code_keys" "$(jq -r '.sinks[].token_env' config/sinks.json)" | sort -u)
+          fi
           # Older revisions read MQTT_TOPIC_* by scanning the environment.
           unread_exemptions='RUST_LOG'
           if grep -Fq 'strip_prefixed(env::vars(), "MQTT_TOPIC_")' src/config.rs; then

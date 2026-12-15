@@ -1,0 +1,63 @@
+# Local demo stack: Mosquitto + InfluxDB + smarthome-ingest.
+# Demo credentials only. Do not expose these ports or reuse these values in production.
+# Usage: docs/getting-started.md
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    ports:
+      - "127.0.0.1:1883:1883"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-data:/mosquitto/data
+
+  influxdb:
+    image: influxdb:2.7
+    ports:
+      - "127.0.0.1:8086:8086"
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: admin
+      DOCKER_INFLUXDB_INIT_PASSWORD: quickstart-password
+      DOCKER_INFLUXDB_INIT_ORG: smarthome
+      DOCKER_INFLUXDB_INIT_BUCKET: sensors
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: quickstart-token
+    volumes:
+      - ./influxdb-init.sh:/docker-entrypoint-initdb.d/influxdb-init.sh:ro
+      - influxdb-data:/var/lib/influxdb2
+
+  ingest:
+    build: ../../..
+    image: smarthome-ingest:local
+    depends_on: [mosquitto, influxdb]
+    ports:
+      - "127.0.0.1:8085:8085" # HTTP API
+      - "127.0.0.1:9090:9090" # Prometheus metrics
+    volumes:
+      - ../..:/app/config:ro # the repository's config/ directory
+      - wal:/data/wal
+      - quarantine:/data/quarantine
+    environment:
+      RUST_LOG: info
+      INPUT_SOURCE: mqtt
+      MQTT_HOST: mosquitto
+      MQTT_PORT: "1883"
+      MQTT_CLIENT_ID: smarthome-ingest
+      MQTT_TOPIC_DLQ: smarthome/_dlq/ingest
+      INGEST_ROUTES_FILE: /app/config/routes.json
+      INGEST_SINKS_FILE: /app/config/sinks.json
+      INGEST_HISTORY_TOKEN: quickstart-token # referenced by token_env in sinks.json
+      BATCH_SIZE: "500"
+      FLUSH_INTERVAL_MS: "1000"
+      WAL_DIR: /data/wal
+      QUARANTINE_DIR: /data/quarantine
+      QUARANTINE_MAX_BYTES: "268435456"
+      CACHE_BIND: 0.0.0.0:8085
+      CACHE_TTL_MS: "60000"
+      CACHE_BUFFER: "1024"
+      METRICS_BIND: 0.0.0.0:9090
+
+volumes:
+  mosquitto-data:
+  influxdb-data:
+  wal:
+  quarantine:
