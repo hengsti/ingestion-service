@@ -1,7 +1,10 @@
 use std::{
     collections::BTreeMap,
+    fs,
+    path::Path,
     process,
     process::Command,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -10,11 +13,19 @@ use serde_json::{json, Value};
 use smarthome_ingest::{
     config::sinks::{IotdbConnectionConfig, RedisConnectionConfig, SinkBackend},
     infrastructure::{
-        sink::{build_output, Encoder},
-        wal::types::WalEvent,
+        operations::OutputOperation,
+        sink::{build_output, Encoder, Sink},
+        wal::{
+            cursor::read_cursor,
+            forwarder::run_forwarder,
+            segment::{list_segments, segment_path},
+            types::{WalEvent, WalOptions},
+            wal::Wal,
+        },
     },
     model::messages::telemetry::{TelemetryRecord, TelemetryValue},
 };
+use tokio::{sync::watch, task::JoinHandle};
 
 #[cfg(feature = "kafka")]
 use smarthome_ingest::{
@@ -34,6 +45,66 @@ use rdkafka::{
 const IOTDB_USERNAME: &str = "root";
 const IOTDB_PASSWORD: &str = "root";
 const REDIS_PASSWORD: &str = "synthetic-redis-it-password";
+
+#[test]
+#[ignore = "requires the Docker Compose CLI"]
+fn test_adapter_compose_services_are_opt_in_and_have_healthchecks() -> Result<()> {
+    let default = render_adapter_compose(None)?;
+    ensure!(
+        default["services"]
+            .as_object()
+            .context("default services")?
+            .is_empty(),
+        "adapter services must not start without an explicit profile"
+    );
+    for (service, profile) in [("redis", "redis"), ("kafka", "kafka"), ("iotdb", "iotdb")] {
+        let compose = render_adapter_compose(Some(profile))?;
+        let services = compose["services"]
+            .as_object()
+            .context("profile services")?;
+        ensure!(
+            services.len() == 1 && services.contains_key(service),
+            "{profile} must select only {service}"
+        );
+        let config = &compose["services"][service];
+        ensure!(
+            config["profiles"] == json!([profile]),
+            "{service} must be isolated behind its own optional profile"
+        );
+        ensure!(
+            config["healthcheck"].is_object(),
+            "{service} must declare a Compose readiness probe"
+        );
+    }
+    Ok(())
+}
+
+fn render_adapter_compose(profile: Option<&str>) -> Result<Value> {
+    let compose_file =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compose.adapters.yaml");
+    let mut command = Command::new("docker");
+    command
+        .args(["compose", "-f"])
+        .arg(compose_file)
+        .args(["-p", "ingest-adapters-profile-test"]);
+    if let Some(profile) = profile {
+        command.args(["--profile", profile]);
+    }
+    command
+        .args(["config", "--format", "json"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    let output = command.output()?;
+    ensure!(
+        output.stdout.len() <= 64 * 1024 && output.stderr.len() <= 64 * 1024,
+        "Compose render output exceeded its bound"
+    );
+    ensure!(
+        output.status.success(),
+        "Compose render failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
 
 fn unique_id() -> String {
     let nanos = SystemTime::now()
@@ -83,6 +154,123 @@ fn prepare_event(
     })
 }
 
+fn assert_json_record(payload: &str, record: &TelemetryRecord) -> Result<()> {
+    let saved: Value = serde_json::from_str(payload)?;
+    ensure!(saved["version"] == 1, "unexpected JSON event version");
+    ensure!(saved["route_id"] == record.route_id, "route ID changed");
+    ensure!(saved["device_id"] == record.device_id, "device ID changed");
+    ensure!(
+        saved["measurement"] == record.measurement,
+        "measurement changed"
+    );
+    ensure!(
+        saved["timestamp_ms"] == record.timestamp_ms,
+        "timestamp changed"
+    );
+    ensure!(
+        saved["tags"] == serde_json::to_value(&record.tags)?,
+        "telemetry tags changed"
+    );
+    ensure!(
+        saved["fields"]["temperature_c"] == json!({"type": "float", "value": 21.5}),
+        "telemetry fields changed"
+    );
+    ensure!(
+        saved["source_topic"] == record.source_topic,
+        "source topic changed"
+    );
+    Ok(())
+}
+
+fn pending_wal_bytes(dir: &Path) -> Result<u64> {
+    let cursor = read_cursor(dir)?;
+    let segments = list_segments(dir)?;
+    if let Some(cursor) = cursor {
+        ensure!(
+            segments.binary_search(&cursor.segment_id).is_ok(),
+            "WAL cursor points to a missing segment"
+        );
+    }
+
+    segments.into_iter().try_fold(0u64, |pending, id| {
+        let length = fs::metadata(segment_path(dir, id))?.len();
+        let committed = match cursor {
+            Some(cursor) if id < cursor.segment_id => length,
+            Some(cursor) if id == cursor.segment_id => cursor.byte_offset,
+            _ => 0,
+        };
+        ensure!(committed <= length, "WAL cursor exceeds its segment");
+        pending
+            .checked_add(length - committed)
+            .context("pending WAL byte count overflow")
+    })
+}
+
+async fn start_wal_forwarder(
+    dir: &Path,
+    backend: &'static str,
+    sink: Arc<dyn Sink>,
+    event: WalEvent,
+) -> Result<(Wal, watch::Sender<bool>, JoinHandle<Result<()>>)> {
+    let (wal, subscription) = Wal::open_output(WalOptions {
+        dir: dir.to_path_buf(),
+        max_bytes: 128 * 1024 * 1024,
+        segment_bytes: 1024 * 1024,
+        queue_capacity: 16,
+    })
+    .await?;
+    wal.append_durable(event)
+        .await
+        .map_err(|error| anyhow!("WAL append failed: {error:?}"))?;
+
+    let output = OutputOperation::new(
+        Arc::from("adapter-integration"),
+        backend,
+        true,
+        subscription.forwarder_state(),
+        wal.capacity_handle(),
+    );
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let forwarder = tokio::spawn(run_forwarder(
+        subscription,
+        sink,
+        1,
+        100,
+        output,
+        shutdown_rx,
+    ));
+    Ok((wal, shutdown_tx, forwarder))
+}
+
+async fn wait_for_wal_commit(dir: &Path, timeout: Duration) -> Result<()> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            if read_cursor(dir)?.is_some() && pending_wal_bytes(dir)? == 0 {
+                return Ok::<(), anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("output WAL cursor did not reach the durable head")??;
+    Ok(())
+}
+
+async fn stop_wal_forwarder(
+    wal: Wal,
+    shutdown_tx: watch::Sender<bool>,
+    forwarder: JoinHandle<Result<()>>,
+) -> Result<()> {
+    shutdown_tx
+        .send(true)
+        .map_err(|error| anyhow!("forwarder shutdown channel closed: {error}"))?;
+    drop(wal);
+    tokio::time::timeout(Duration::from_secs(5), forwarder)
+        .await
+        .context("output WAL forwarder did not stop")???;
+    Ok(())
+}
+
 fn host_port(variable: &str, default: &str) -> String {
     std::env::var(variable).unwrap_or_else(|_| default.to_owned())
 }
@@ -124,10 +312,19 @@ async fn redis_streams_store_prepared_wal_event() -> Result<()> {
     let target = format!("ingest-it:{}", unique_id());
     let record = telemetry_record(&format!("sensor-{}", unique_id()));
     let event = prepare_event(encoder.as_ref(), &record, &target)?;
-
-    sink.write(std::slice::from_ref(&event))
-        .await
-        .map_err(|error| anyhow!("Redis sink write failed: {error}"))?;
+    let dir = tempfile::tempdir()?;
+    let (wal, shutdown, forwarder) =
+        start_wal_forwarder(dir.path(), "redis", sink, event.clone()).await?;
+    ensure!(pending_wal_bytes(dir.path())? > 0, "append must be pending");
+    wait_for_wal_commit(dir.path(), Duration::from_secs(30)).await?;
+    ensure!(
+        read_cursor(dir.path())?.is_some(),
+        "Redis write did not advance the WAL cursor"
+    );
+    ensure!(
+        pending_wal_bytes(dir.path())? == 0,
+        "Redis commit left pending WAL bytes"
+    );
 
     let client = redis::Client::open(format!("redis://:{REDIS_PASSWORD}@{host}:{port}/0"))?;
     let mut connection = client.get_multiplexed_async_connection().await?;
@@ -138,13 +335,20 @@ async fn redis_streams_store_prepared_wal_event() -> Result<()> {
         .query_async(&mut connection)
         .await?;
     ensure!(entries.len() == 1, "expected one Redis stream entry");
-    ensure!(
-        entries[0]
-            .1
-            .iter()
-            .any(|(_, value)| value == &event.payload),
-        "Redis stream entry did not contain the prepared WAL payload"
-    );
+    let saved_payload = entries[0]
+        .1
+        .iter()
+        .find(|(key, _)| key == "payload")
+        .map(|(_, value)| value)
+        .context("Redis stream entry did not contain its payload")?;
+    ensure!(saved_payload == &event.payload, "Redis payload changed");
+    assert_json_record(saved_payload, &record)?;
+
+    stop_wal_forwarder(wal, shutdown, forwarder).await?;
+    let _: u64 = redis::cmd("DEL")
+        .arg(&target)
+        .query_async(&mut connection)
+        .await?;
     Ok(())
 }
 
@@ -172,15 +376,23 @@ async fn redis_wrong_type_retains_the_prepared_event_for_replay() -> Result<()> 
         .query_async(&mut connection)
         .await?;
 
+    let dir = tempfile::tempdir()?;
+    let (wal, shutdown, forwarder) =
+        start_wal_forwarder(dir.path(), "redis", sink, event.clone()).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     ensure!(
-        sink.write(std::slice::from_ref(&event)).await.is_err(),
-        "Redis wrong-key-type error must retain the batch"
+        read_cursor(dir.path())?.is_none(),
+        "Redis wrong-key-type error advanced the WAL cursor"
+    );
+    ensure!(
+        pending_wal_bytes(dir.path())? > 0,
+        "Redis wrong-key-type error lost pending WAL bytes"
     );
     let _: u64 = redis::cmd("DEL")
         .arg(&target)
         .query_async(&mut connection)
         .await?;
-    sink.write(std::slice::from_ref(&event)).await?;
+    wait_for_wal_commit(dir.path(), Duration::from_secs(30)).await?;
 
     let entries: Vec<(String, Vec<(String, String)>)> = redis::cmd("XRANGE")
         .arg(&target)
@@ -192,13 +404,23 @@ async fn redis_wrong_type_retains_the_prepared_event_for_replay() -> Result<()> 
         entries.len() == 1,
         "expected one recovered Redis stream entry"
     );
+    let saved_payload = entries[0]
+        .1
+        .iter()
+        .find(|(key, _)| key == "payload")
+        .map(|(_, value)| value)
+        .context("Redis replay did not contain its payload")?;
     ensure!(
-        entries[0]
-            .1
-            .iter()
-            .any(|(_, value)| value == &event.payload),
-        "Redis replay did not use the prepared WAL payload"
+        saved_payload == &event.payload,
+        "Redis replay changed the payload"
     );
+    assert_json_record(saved_payload, &record)?;
+
+    stop_wal_forwarder(wal, shutdown, forwarder).await?;
+    let _: u64 = redis::cmd("DEL")
+        .arg(&target)
+        .query_async(&mut connection)
+        .await?;
     Ok(())
 }
 
@@ -220,10 +442,24 @@ async fn redis_broker_outage_retains_the_batch_until_recovery() -> Result<()> {
     let event = prepare_event(encoder.as_ref(), &record, &target)?;
 
     adapter_compose_action(&["stop", "redis"])?;
-    let unconfirmed = sink.write(std::slice::from_ref(&event)).await.is_err();
+    let dir = tempfile::tempdir()?;
+    let (wal, shutdown, forwarder) =
+        start_wal_forwarder(dir.path(), "redis", sink, event.clone()).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    ensure!(
+        read_cursor(dir.path())?.is_none(),
+        "Redis outage advanced the WAL cursor"
+    );
+    ensure!(
+        pending_wal_bytes(dir.path())? > 0,
+        "Redis outage lost pending WAL bytes"
+    );
+    ensure!(
+        !forwarder.is_finished(),
+        "Redis forwarder exited during outage"
+    );
     adapter_compose_action(&["up", "-d", "--wait", "--wait-timeout", "240", "redis"])?;
-    ensure!(unconfirmed, "Redis outage must not confirm the batch");
-    sink.write(std::slice::from_ref(&event)).await?;
+    wait_for_wal_commit(dir.path(), Duration::from_secs(60)).await?;
 
     let client = redis::Client::open(format!("redis://:{REDIS_PASSWORD}@{host}:{port}/0"))?;
     let mut connection = client.get_multiplexed_async_connection().await?;
@@ -237,13 +473,23 @@ async fn redis_broker_outage_retains_the_batch_until_recovery() -> Result<()> {
         entries.len() == 1,
         "expected one recovered Redis stream entry"
     );
+    let saved_payload = entries[0]
+        .1
+        .iter()
+        .find(|(key, _)| key == "payload")
+        .map(|(_, value)| value)
+        .context("Redis recovery did not contain its payload")?;
     ensure!(
-        entries[0]
-            .1
-            .iter()
-            .any(|(_, value)| value == &event.payload),
-        "Redis recovery did not use the prepared WAL payload"
+        saved_payload == &event.payload,
+        "Redis recovery changed the payload"
     );
+    assert_json_record(saved_payload, &record)?;
+
+    stop_wal_forwarder(wal, shutdown, forwarder).await?;
+    let _: u64 = redis::cmd("DEL")
+        .arg(&target)
+        .query_async(&mut connection)
+        .await?;
     Ok(())
 }
 
@@ -292,26 +538,33 @@ async fn iotdb_table_rest_stores_prepared_wal_event() -> Result<()> {
     let target = "telemetry";
     let record = telemetry_record(&device_id);
     let event = prepare_event(encoder.as_ref(), &record, target)?;
-    sink.write(std::slice::from_ref(&event))
-        .await
-        .map_err(|error| anyhow!("IoTDB initial HTTPS write failed: {error:?}"))?;
+
     adapter_compose_action(&["stop", "iotdb"])?;
-    let unconfirmed = sink.write(std::slice::from_ref(&event)).await.is_err();
+    let dir = tempfile::tempdir()?;
+    let (wal, shutdown, forwarder) = start_wal_forwarder(dir.path(), "iotdb", sink, event).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    ensure!(
+        read_cursor(dir.path())?.is_none(),
+        "IoTDB outage advanced the WAL cursor"
+    );
+    ensure!(
+        pending_wal_bytes(dir.path())? > 0,
+        "IoTDB outage lost pending WAL bytes"
+    );
+    ensure!(
+        !forwarder.is_finished(),
+        "IoTDB forwarder exited during outage"
+    );
     adapter_compose_action(&["up", "-d", "--wait", "--wait-timeout", "240", "iotdb"])?;
     wait_for_iotdb(&client, &base_url).await?;
-    ensure!(unconfirmed, "IoTDB outage must not confirm the batch");
-    sink.write(std::slice::from_ref(&event))
-        .await
-        .map_err(|error| anyhow!("IoTDB sink write failed: {error:?}"))?;
+    wait_for_wal_commit(dir.path(), Duration::from_secs(60)).await?;
 
     let response: Value = client
         .post(format!("{base_url}/rest/table/v1/query"))
         .basic_auth(IOTDB_USERNAME, Some(IOTDB_PASSWORD))
         .json(&json!({
             "database": database,
-            "sql": format!(
-                "SELECT device_id, house, room, temperature_c FROM telemetry WHERE device_id = '{device_id}'"
-            ),
+            "sql": format!("SELECT time, device_id, house, room, temperature_c FROM telemetry WHERE device_id = '{device_id}'"),
             "row_limit": 10
         }))
         .send()
@@ -323,16 +576,27 @@ async fn iotdb_table_rest_stores_prepared_wal_event() -> Result<()> {
         .as_array()
         .context("IoTDB query response did not contain rows")?;
     ensure!(
-        values.iter().any(|row| {
-            row.as_array().is_some_and(|columns| {
-                columns.first() == Some(&Value::String(device_id.clone()))
-                    && columns.get(1) == Some(&Value::String("integration".to_owned()))
-                    && columns.get(2) == Some(&Value::String("lab".to_owned()))
-                    && columns.get(3) == Some(&json!(21.5))
-            })
-        }),
-        "IoTDB query did not return the prepared telemetry row"
+        values.len() == 1,
+        "expected one IoTDB row for the prepared record"
     );
+    let columns = values[0]
+        .as_array()
+        .context("IoTDB query row is not an array")?;
+    ensure!(
+        columns.first() == Some(&json!(record.timestamp_ms))
+            && columns.get(1) == Some(&Value::String(device_id))
+            && columns.get(2) == Some(&Value::String("integration".to_owned()))
+            && columns.get(3) == Some(&Value::String("lab".to_owned()))
+            && columns.get(4) == Some(&json!(21.5)),
+        "IoTDB row fields or timestamp differ from the prepared record"
+    );
+    ensure!(
+        read_cursor(dir.path())?.is_some() && pending_wal_bytes(dir.path())? == 0,
+        "IoTDB acceptance did not settle the output WAL"
+    );
+
+    stop_wal_forwarder(wal, shutdown, forwarder).await?;
+    iotdb_non_query(&client, &base_url, "", &format!("DROP DATABASE {database}")).await?;
     Ok(())
 }
 
@@ -472,7 +736,7 @@ async fn kafka_publishes_prepared_wal_event_and_delivery_key() -> Result<()> {
             password: None,
             tls_ca_path: None,
         },
-        client_id: "smarthome-ingest-integration".to_owned(),
+        client_id: format!("ingest-it-{id}"),
     })?;
     let event = prepare_event(encoder.as_ref(), &record, &target)?;
     let mut expected_value = String::new();
@@ -480,20 +744,24 @@ async fn kafka_publishes_prepared_wal_event_and_delivery_key() -> Result<()> {
     create_kafka_topic(&bootstrap_servers, &target).await?;
 
     adapter_compose_action(&["stop", "kafka"])?;
-    let mut write = tokio::spawn(async move {
-        sink.write(std::slice::from_ref(&event))
-            .await
-            .map_err(|error| anyhow!("Kafka sink write failed: {error}"))
-    });
-    let pending_while_stopped = tokio::time::timeout(Duration::from_secs(2), &mut write)
-        .await
-        .is_err();
-    adapter_compose_action(&["up", "-d", "--wait", "--wait-timeout", "240", "kafka"])?;
+    let dir = tempfile::tempdir()?;
+    let (wal, shutdown, forwarder) =
+        start_wal_forwarder(dir.path(), "kafka", sink, event.clone()).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     ensure!(
-        pending_while_stopped,
-        "Kafka delivery must remain pending while the broker is stopped"
+        read_cursor(dir.path())?.is_none(),
+        "Kafka outage advanced the WAL cursor"
     );
-    tokio::time::timeout(Duration::from_secs(180), write).await???;
+    ensure!(
+        pending_wal_bytes(dir.path())? > 0,
+        "Kafka outage lost pending WAL bytes"
+    );
+    ensure!(
+        !forwarder.is_finished(),
+        "Kafka forwarder exited during outage"
+    );
+    adapter_compose_action(&["up", "-d", "--wait", "--wait-timeout", "240", "kafka"])?;
+    wait_for_wal_commit(dir.path(), Duration::from_secs(180)).await?;
 
     let consumer: StreamConsumer = ClientConfig::new()
         .set("bootstrap.servers", &bootstrap_servers)
@@ -515,107 +783,18 @@ async fn kafka_publishes_prepared_wal_event_and_delivery_key() -> Result<()> {
         message.payload() == Some(expected_value.as_bytes()),
         "Kafka message did not match the prepared WAL payload"
     );
-    Ok(())
-}
-
-#[cfg(feature = "kafka")]
-#[tokio::test]
-#[ignore = "requires Kafka from tests/compose.adapters.yaml"]
-async fn kafka_missing_topic_retains_wal_until_provisioned() -> Result<()> {
-    use std::sync::Arc;
-
-    use rdkafka::{Offset, TopicPartitionList};
-    use smarthome_ingest::infrastructure::{
-        operations::OutputOperation,
-        wal::{cursor::read_cursor, forwarder::run_forwarder, types::WalOptions, wal::Wal},
-    };
-
-    let port = host_port("INGEST_IT_KAFKA_PORT", "19092");
-    let host = host_name("INGEST_IT_KAFKA_HOST");
-    let bootstrap_servers = format!("{host}:{port}");
-    let id = unique_id();
-    let target = format!("ingest-missing-{id}");
-    let record = telemetry_record(&format!("sensor-{id}"));
-    let (encoder, sink) = build_output(&SinkBackend::Kafka {
-        connection: KafkaConnectionConfig {
-            bootstrap_servers: bootstrap_servers.clone(),
-            security_protocol: KafkaSecurityProtocol::Plaintext,
-            sasl_mechanism: None,
-            username: None,
-            password: None,
-            tls_ca_path: None,
-        },
-        client_id: format!("ingest-missing-{id}"),
-    })?;
-    let event = prepare_event(encoder.as_ref(), &record, &target)?;
-    let mut expected_value = String::new();
-    JsonEventEncoder.encode(&record, &mut expected_value)?;
-    let dir = tempfile::Builder::new()
-        .prefix("kafka-wal-")
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
-    let (wal, sub) = Wal::open_output(WalOptions {
-        dir: dir.path().to_path_buf(),
-        max_bytes: 128 * 1024 * 1024,
-        segment_bytes: 1024 * 1024,
-        queue_capacity: 16,
-    })
-    .await?;
-    wal.append_durable(event)
-        .await
-        .map_err(|error| anyhow!("WAL append failed: {error:?}"))?;
-    let output = OutputOperation::new(
-        Arc::from("kafka-test"),
-        "kafka",
-        true,
-        sub.forwarder_state(),
-        wal.capacity_handle(),
-    );
-    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let forwarder = tokio::spawn(run_forwarder(sub, sink, 1, 100, output, shutdown_rx));
-
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_json_record(
+        std::str::from_utf8(message.payload().context("Kafka payload missing")?)?,
+        &record,
+    )?;
     ensure!(
-        read_cursor(dir.path())?.is_none(),
-        "missing topic committed WAL"
-    );
-    ensure!(!forwarder.is_finished(), "forwarder exited unexpectedly");
-    let inspector: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", &bootstrap_servers)
-        .set("group.id", format!("inspect-{id}"))
-        .set("allow.auto.create.topics", "false")
-        .create()?;
-    let metadata = inspector.fetch_metadata(None, Duration::from_secs(10))?;
-    ensure!(
-        metadata.topics().iter().all(|topic| topic.name() != target),
-        "producer unexpectedly created missing topic"
+        pending_wal_bytes(dir.path())? == 0,
+        "Kafka delivery left pending WAL bytes"
     );
 
-    create_kafka_topic(&bootstrap_servers, &target).await?;
-    tokio::time::timeout(Duration::from_secs(180), async {
-        loop {
-            if read_cursor(dir.path())?.is_some() {
-                break Ok::<(), anyhow::Error>(());
-            }
-            ensure!(!forwarder.is_finished(), "forwarder exited unexpectedly");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await??;
-    let mut partitions = TopicPartitionList::new();
-    partitions.add_partition_offset(&target, 0, Offset::Beginning)?;
-    inspector.assign(&partitions)?;
-    let message = receive_kafka(&inspector).await?;
-    ensure!(message.topic() == target, "replay used the wrong topic");
-    ensure!(
-        message.key() == Some(record.device_id.as_bytes()),
-        "replay used the wrong key"
-    );
-    ensure!(
-        message.payload() == Some(expected_value.as_bytes()),
-        "replay changed the saved payload"
-    );
-    forwarder.abort();
-    let _ = forwarder.await;
-    drop(wal);
+    stop_wal_forwarder(wal, shutdown, forwarder).await?;
+    // librdkafka's destroy waits for every fetched message to be released.
+    drop(message);
+    drop(consumer);
     Ok(())
 }

@@ -146,6 +146,8 @@ fn test_compose_stack_is_isolated_and_uses_deployment_images() -> Result<()> {
     command
         .env("INGEST_IT_MQTT_PORT", "0")
         .env("INGEST_IT_EMQX_API_PORT", "0")
+        .env("INGEST_IT_MQTT_OUTPUT_PORT", "0")
+        .env("INGEST_IT_EMQX_OUTPUT_API_PORT", "0")
         .env("INGEST_IT_INFLUX_PORT", "0")
         .env("INGEST_IT_INFLUX_MIRROR_PORT", "0")
         .args([
@@ -162,12 +164,13 @@ fn test_compose_stack_is_isolated_and_uses_deployment_images() -> Result<()> {
     let stack: serde_json::Value =
         serde_json::from_str(&output).context("parse integration Compose")?;
     assert_eq!(stack["services"]["emqx"]["image"], "emqx/emqx:6.3.1");
+    assert_eq!(stack["services"]["emqx-output"]["image"], "emqx/emqx:6.3.1");
     assert_eq!(stack["services"]["influxdb"]["image"], "influxdb:2.7");
     assert_eq!(
         stack["services"]["influxdb-mirror"]["image"],
         "influxdb:2.7"
     );
-    for service in ["emqx", "influxdb", "influxdb-mirror"] {
+    for service in ["emqx", "emqx-output", "influxdb", "influxdb-mirror"] {
         assert!(stack["services"][service].get("container_name").is_none());
         for port in stack["services"][service]["ports"]
             .as_array()
@@ -177,6 +180,11 @@ fn test_compose_stack_is_isolated_and_uses_deployment_images() -> Result<()> {
             assert_eq!(port["published"], "0");
         }
     }
+    assert_ne!(
+        stack["services"]["emqx"]["volumes"][0]["source"],
+        stack["services"]["emqx-output"]["volumes"][0]["source"],
+        "the two brokers must not share session data"
+    );
     for volume in stack["volumes"]
         .as_object()
         .context("named volumes")?
@@ -285,6 +293,77 @@ async fn test_mqtt_output_reconnects_and_confirms_the_saved_batch() -> Result<()
     .await;
     let restore_broker = if broker_stopped {
         harness.restart_broker()
+    } else {
+        Ok(())
+    };
+    harness.finish(result.and(restore_broker)).await
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated two-broker stack and debug integration-test-hooks"]
+async fn test_mqtt_source_and_sink_share_a_topic_across_brokers_and_reconnect_independently(
+) -> Result<()> {
+    let mut harness = broker::Harness::connect().await?;
+    let device = harness.device_id("cross-broker");
+    let topic = format!("smarthome/{device}/bme680");
+    harness
+        .use_mqtt_output_on_second_broker(topic.clone())
+        .await?;
+    let mut output_broker_stopped = false;
+    let result = async {
+        harness.start(None)?;
+        harness.wait_ready().await?;
+        let output_client_id = format!("{}-output", harness.client_id());
+        ensure!(output_client_id != harness.client_id());
+        let mut subscriber = harness.subscribe_output(&topic).await?;
+
+        let (input_topic, payload) = broker::sensor_payload(&device, 1)?;
+        ensure!(input_topic == topic);
+        harness.publish(&input_topic, payload).await?;
+        harness.wait_subscriber_ack(1).await?;
+        let expected = harness
+            .journal_records(broker::HISTORY_JOURNAL)?
+            .into_iter()
+            .find(|event| event.payload.contains(&format!("{device}-1")))
+            .context("saved first MQTT output")?
+            .payload;
+        let publication = subscriber.receive().await?;
+        assert_eq!(publication.topic, topic);
+        assert_eq!(publication.payload.as_ref(), expected.as_bytes());
+        harness.wait_committed(1).await?;
+
+        harness.stop_output_broker()?;
+        output_broker_stopped = true;
+        let (input_topic, payload) = broker::sensor_payload(&device, 2)?;
+        harness.publish(&input_topic, payload).await?;
+        harness.wait_subscriber_ack(2).await?;
+        harness.wait_ready().await?;
+        let expected = harness
+            .journal_records(broker::HISTORY_JOURNAL)?
+            .into_iter()
+            .find(|event| event.payload.contains(&format!("{device}-2")))
+            .context("saved second MQTT output")?
+            .payload;
+
+        harness.restart_output_broker()?;
+        output_broker_stopped = false;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let publication = subscriber.receive().await?;
+                if publication.topic == topic && publication.payload.as_ref() == expected.as_bytes()
+                {
+                    break Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await
+        .context("second broker did not redeliver the saved output")??;
+        harness.wait_committed(2).await?;
+        Ok(())
+    }
+    .await;
+    let restore_broker = if output_broker_stopped {
+        harness.restart_output_broker()
     } else {
         Ok(())
     };

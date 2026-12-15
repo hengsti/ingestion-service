@@ -13,6 +13,7 @@ RUN if [ "$ENABLE_KAFKA" = "true" ]; then \
     fi
 
 FROM debian:bookworm-slim
+LABEL io.github.hengsti.ingestion-service.check-wal-settled="true"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 wget \
     && rm -rf /var/lib/apt/lists/* \
     && adduser --disabled-password --gecos '' appuser \

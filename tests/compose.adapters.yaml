@@ -1,5 +1,6 @@
 services:
   redis:
+    profiles: ["redis"]
     image: redis:7.4.2-alpine
     command:
       [
@@ -28,6 +29,7 @@ services:
       retries: 60
 
   kafka:
+    profiles: ["kafka"]
     image: apache/kafka:4.4.0
     ports:
       - "127.0.0.1:${INGEST_IT_KAFKA_PORT:-19092}:9094"
@@ -65,6 +67,7 @@ services:
       start_period: 30s
 
   iotdb:
+    profiles: ["iotdb"]
     image: apache/iotdb:2.0.12-standalone
     ports:
       - "127.0.0.1:${INGEST_IT_IOTDB_PORT:-18080}:18080"
@@ -72,6 +75,12 @@ services:
       - ./fixtures/iotdb/iotdb-system.properties:/iotdb/conf/iotdb-system.properties:ro
       - ./fixtures/iotdb/iotdb-test.p12:/iotdb/conf/iotdb-test.p12:ro
       - iotdb-data:/iotdb/data
+    healthcheck:
+      test: ["CMD-SHELL", "bash -ec 'echo > /dev/tcp/127.0.0.1/18080'"]
+      interval: 2s
+      timeout: 5s
+      retries: 90
+      start_period: 30s
 
 volumes:
   redis-data:

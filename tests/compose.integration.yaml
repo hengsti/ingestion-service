@@ -1,9 +1,9 @@
 # Isolated test resources only; image versions match the Server deployment.
 services:
-  emqx:
+  emqx: &emqx
     image: emqx/emqx:6.3.1
     hostname: emqx
-    environment:
+    environment: &emqx-environment
       EMQX_NODE__NAME: emqx@emqx
       EMQX_DURABLE_SESSIONS__ENABLE: "true"
       EMQX_MQTT__SESSION_EXPIRY_INTERVAL: 1h
@@ -34,6 +34,23 @@ services:
       options:
         max-size: 2m
         max-file: "1"
+
+  emqx-output:
+    <<: *emqx
+    hostname: emqx-output
+    environment:
+      <<: *emqx-environment
+      EMQX_NODE__NAME: emqx@emqx-output
+    ports:
+      - "127.0.0.1:${INGEST_IT_MQTT_OUTPUT_PORT:-0}:8883"
+      - "127.0.0.1:${INGEST_IT_EMQX_OUTPUT_API_PORT:-0}:18083"
+    volumes:
+      - emqx-output-data:/opt/emqx/data
+      - emqx-output-log:/opt/emqx/log
+      - ./fixtures/broker/api-key:/opt/emqx/etc/test-api-key:ro
+      - ./fixtures/broker/tls-ca.pem:/opt/emqx/etc/certs/tls-ca.pem:ro
+      - ./fixtures/broker/tls-cert.pem:/opt/emqx/etc/certs/tls-cert.pem:ro
+      - ./fixtures/broker/tls-key.pem:/opt/emqx/etc/certs/tls-key.pem:ro
 
   influxdb: &influx
     image: influxdb:2.7
@@ -71,6 +88,8 @@ services:
 volumes:
   emqx-data:
   emqx-log:
+  emqx-output-data:
+  emqx-output-log:
   influx-data:
   influx-config:
   influx-mirror-data:

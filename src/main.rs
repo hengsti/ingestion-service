@@ -508,8 +508,18 @@ fn run_config_check_command() -> Result<bool> {
             }
             Ok(true)
         }
+        [flag] if flag == "--check-wal-settled" => {
+            if let Err(error) = check_wal_settled() {
+                let diagnostic: String = format!("{error:#}").chars().take(1024).collect();
+                bail!("candidate WAL settlement check failed: {diagnostic}");
+            }
+            Ok(true)
+        }
         [flag, ..] if flag == "--check-config" => {
             bail!("usage: --check-config");
+        }
+        [flag, ..] if flag == "--check-wal-settled" => {
+            bail!("usage: --check-wal-settled");
         }
         _ => Ok(false),
     }
@@ -523,6 +533,14 @@ fn check_config() -> Result<()> {
         routes.subscriptions().len(),
         sinks.len(),
     );
+    Ok(())
+}
+
+fn check_wal_settled() -> Result<()> {
+    let cfg = Config::from_env()?;
+    cfg.compile_outputs()?;
+    OutputJournals::check_drained(&cfg.wal_dir)?;
+    println!("No pending candidate WAL; settlement is proven.");
     Ok(())
 }
 

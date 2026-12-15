@@ -4,9 +4,14 @@ use std::{
     process::{Command, Output},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use tempfile::TempDir;
+
+use smarthome_ingest::{
+    config::sinks::preflight,
+    infrastructure::{output::OutputJournals, wal::types::WalEvent},
+};
 
 fn preflight_command(directory: &TempDir, routes_file: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_smarthome-ingest"));
@@ -207,6 +212,139 @@ fn test_check_config_accepts_production_bundle_without_journal_side_effects() ->
     assert!(combined_output(&output).contains("valid"));
     assert!(!directory.path().join("wal").exists());
     assert!(!directory.path().join("quarantine").exists());
+    Ok(())
+}
+
+#[test]
+fn test_check_wal_settled_reports_no_pending_candidate_wal_without_side_effects() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let output = preflight_command(&directory, &production_routes())
+        .arg("--check-wal-settled")
+        .output()?;
+
+    assert!(output.status.success(), "{}", combined_output(&output));
+    assert!(combined_output(&output).contains("No pending candidate WAL"));
+    assert!(!directory.path().join("wal").exists());
+    assert!(!directory.path().join("quarantine").exists());
+    Ok(())
+}
+
+#[test]
+fn test_cd_rollback_requires_candidate_wal_settlement_success() -> Result<()> {
+    let workflow = include_str!("../.github/workflows/cd.yaml");
+    let dockerfile = include_str!("../Dockerfile");
+    let stop = workflow
+        .find("Stop candidate and prove its output WAL is settled")
+        .context("candidate stop step")?;
+    let capability = workflow
+        .find("io.github.hengsti.ingestion-service.check-wal-settled")
+        .context("candidate checker capability gate")?;
+    let check = workflow
+        .find("--check-wal-settled")
+        .context("candidate settlement command")?;
+    let timeout = workflow
+        .find("timeout --foreground --signal=TERM --kill-after=10s 120s docker wait")
+        .context("bounded candidate settlement check")?;
+    let cleanup = workflow
+        .find("docker rm -f \"${check_container_name}\"")
+        .context("candidate settlement container cleanup")?;
+    let restore = workflow
+        .find("Restore previous image, configuration, and environment")
+        .context("previous deployment restore step")?;
+    assert!(stop < capability && capability < check && check < timeout);
+    assert!(cleanup < check && cleanup < restore);
+    assert!(workflow[capability..check].contains("!= \"true\""));
+    assert!(dockerfile.contains("io.github.hengsti.ingestion-service.check-wal-settled=\"true\""));
+    assert!(workflow.contains("trap cleanup_settlement_check EXIT"));
+    let restore_condition = workflow[restore..]
+        .lines()
+        .find(|line| line.trim_start().starts_with("if:"))
+        .context("restore condition")?;
+    assert!(restore_condition.contains("steps.candidate_wal_settlement.outcome == 'success'"));
+    Ok(())
+}
+
+#[test]
+fn test_manual_downgrade_uses_candidate_snapshot_not_active_marker() -> Result<()> {
+    let docs = include_str!("../docs/releasing.md");
+    let manual = docs
+        .split_once("For a manual downgrade")
+        .context("manual downgrade instructions")?
+        .1;
+    let procedure = manual
+        .split_once("Configuration restoration")
+        .context("manual downgrade procedure end")?
+        .0;
+
+    assert!(procedure.contains("candidate_release_key"));
+    assert!(procedure.contains("candidate_image"));
+    assert!(!procedure.contains("$(cat .deploy-state/active)"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_check_wal_settled_rejects_pending_and_unknown_candidate_state() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let sinks_file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("config")
+        .join("sinks.json");
+    let (sinks, _) = preflight(
+        &sinks_file,
+        production_routes(),
+        67_108_864,
+        "test/dlq",
+        |_| Some("synthetic-preflight-token".into()),
+    )?;
+    let wal_dir = directory.path().join("wal");
+    let journals = OutputJournals::open(
+        wal_dir.clone(),
+        directory.path().join("quarantine"),
+        &sinks,
+        67_108_864,
+        2,
+    )
+    .await?;
+    journals.outputs[0]
+        .0
+        .append_durable(WalEvent {
+            sink_target: Some("fixture".into()),
+            topic: "fixture/topic".into(),
+            ts_ms: 123,
+            payload: "value=1i 123".into(),
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    drop(journals);
+
+    let output = preflight_command(&directory, &production_routes())
+        .arg("--check-wal-settled")
+        .output()?;
+    let message = combined_output(&output);
+    assert!(!output.status.success());
+    assert!(message.contains("pending"), "{message}");
+
+    let ambiguous = tempfile::tempdir()?;
+    let root = ambiguous.path().join("wal");
+    let clean_journals = OutputJournals::open(
+        root.clone(),
+        ambiguous.path().join("quarantine"),
+        &sinks,
+        67_108_864,
+        2,
+    )
+    .await?;
+    drop(clean_journals);
+    fs::write(root.join("sinks.inventory.json.tmp"), b"incomplete")?;
+    let output = preflight_command(&ambiguous, &production_routes())
+        .arg("--check-wal-settled")
+        .output()?;
+    let message = combined_output(&output);
+    assert!(!output.status.success());
+    assert!(message.contains("unknown"), "{message}");
+    assert_eq!(
+        fs::read(root.join("sinks.inventory.json.tmp"))?,
+        b"incomplete"
+    );
     Ok(())
 }
 

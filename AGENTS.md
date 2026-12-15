@@ -99,10 +99,10 @@ dispatch does not guarantee per-device processing order across workers.
 - **Replay and commit are coupled:** both retryable and permanent sink errors retain
   the batch without advancing the cursor. Only successful sink writes advance through
   `offset_after`, never past the synced WAL head. Retry cursor commits without
-  repeating an already-completed sink write. The reader can still inspect visible
-  bytes past the head and skip corruption; #39 owns the fail-closed reader contract.
-  A crash before commit can replay writes:
-  do not claim exactly-once or lossless end-to-end delivery.
+  repeating an already-completed sink write. Readers consume only published synced
+  heads and fail closed at a durable gap or corruption; visible bytes past the head
+  are not treated as committed. A crash before commit can replay writes: do not claim
+  exactly-once or lossless end-to-end delivery.
 - **Overflow stays bounded:** a full input worker queue returns the original job and
   increments `ingest_event_queue_full_total` as admission pressure, not a drop count.
   MQTT retains at most one unadmitted input and pauses transport polling while workers
@@ -131,6 +131,11 @@ dispatch does not guarantee per-device processing order across workers.
   reader or cursor-commit fault. Sink retrying/blocked alone does not make intake unready.
   Shutdown disables readiness before draining; HTTP and metrics share the in-memory
   operational snapshots, including per-sink pressure.
+- **Downgrade gate:** after stopping a failed candidate, run
+  `--check-wal-settled` with its image, configuration, and output WAL mount before
+  restoring an older image. Only the explicit “No pending candidate WAL” result permits
+  rollback; pending, active, torn, or otherwise unknown state blocks it. The check covers
+  output journals, not quarantine or source acknowledgement.
 
 ## Rust conventions and change boundaries
 
@@ -232,7 +237,7 @@ Release build: `cargo build --release --locked`. Container build:
 
 | Need | Reference |
 | --- | --- |
-| Overview and documentation index | `readme.md`, `docs\README.md` |
+| Overview and documentation index | `README.md`, `docs\README.md` |
 | Runtime design and extension recipes | `docs\architecture.md`, `docs\development.md` |
 | Environment contract and local startup | `docs\configuration.md`, `docs\tutorial.md` |
 | Publisher payloads, HTTP/SSE, metrics | `docs\messages-and-routing.md`, `docs\http-and-metrics.md` |
