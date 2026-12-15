@@ -360,6 +360,26 @@ mod tests {
         }
     }
 
+    /// Retries while a just-dropped writer thread still holds the journal lock.
+    async fn reopen<F, Fut>(mut open: F) -> Result<(Wal, WalSubscription)>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(Wal, WalSubscription)>>,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let result = open().await;
+            if !result
+                .as_ref()
+                .is_err_and(|error| format!("{error:#}").contains("exclusive journal lock"))
+                || tokio::time::Instant::now() >= deadline
+            {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test]
     async fn output_startup_refuses_pending_legacy_and_accepts_drained_legacy() -> Result<()> {
         let directory = tempdir()?;
@@ -370,7 +390,7 @@ mod tests {
         drop(sub);
         let path = crate::infrastructure::wal::segment::segment_path(directory.path(), 1);
         let original = fs::read(&path)?;
-        let error = match Wal::open_output(opts(directory.path(), 1024, 10)).await {
+        let error = match reopen(|| Wal::open_output(opts(directory.path(), 1024, 10))).await {
             Ok(_) => anyhow::bail!("pending legacy output must prevent startup"),
             Err(error) => error,
         };
@@ -381,13 +401,13 @@ mod tests {
         assert!(read_cursor(directory.path())?.is_none());
 
         // The old path can drain the legacy record without modifying its payload.
-        let (wal, mut sub) = Wal::open(opts(directory.path(), 1024, 10)).await?;
+        let (wal, mut sub) = reopen(|| Wal::open(opts(directory.path(), 1024, 10))).await?;
         let replayed = sub.next().await?.context("legacy replay")?;
         assert_eq!(replayed.event.payload, entry.event.payload);
         sub.commit(replayed.offset_after).await?;
         drop(wal);
         drop(sub);
-        let (wal, mut sub) = Wal::open_output(opts(directory.path(), 1024, 10)).await?;
+        let (wal, mut sub) = reopen(|| Wal::open_output(opts(directory.path(), 1024, 10))).await?;
         let mut targeted = sample_event(1);
         targeted.sink_target = Some("synthetic-bucket".to_owned());
         assert!(wal.append_durable(targeted).await.is_ok());
