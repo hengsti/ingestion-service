@@ -414,6 +414,22 @@ async fn retirement_marker_recovers_a_partially_removed_or_missing_directory() -
 }
 
 #[tokio::test]
+async fn open_fresh_root_accepts_seeded_subscription_manifest() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("outputs");
+    fs::create_dir_all(&root)?;
+    let manifest = root.join(".mqtt-subscriptions.1.json");
+    fs::write(&manifest, b"{}")?;
+
+    let journals = open(dir.path(), &[sink("a", 8086)]).await?;
+
+    assert_eq!(journals.outputs.len(), 1);
+    assert!(root.join("sinks.inventory.json").exists());
+    assert_eq!(fs::read(manifest)?, b"{}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejects_nested_quarantine_and_nonempty_orphan_journal() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let output = dir.path().join("outputs");

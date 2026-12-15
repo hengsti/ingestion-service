@@ -97,7 +97,7 @@ All types also require `id` and `wal_max_bytes`.
 
 - **kafka** requires an image built with the `kafka` feature (the published image is).
   `security_protocol`: `plaintext`, `ssl`, `sasl_plaintext`, `sasl_ssl`.
-  `sasl_mechanism`: `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`.
+  `sasl_mechanism`: `plain`, `scram-sha-256`, `scram-sha-512` (lowercase).
 - **iotdb** credentials and `tls_ca_path` require an `https://` URL.
 - **mqtt** must not reuse the input client ID or publish to an input or DLQ topic on the
   same broker.
@@ -111,7 +111,7 @@ Changing an output's endpoint under the same `id` is refused while data is buffe
 |---|---|
 | `smarthome-ingest` | Runs the service. |
 | `smarthome-ingest --check-config` | Validates env, routes, schemas and sinks, then exits. Prints `Configuration is valid (N routes, M sinks)`. |
-| `smarthome-ingest --check-wal-settled` | Exits 0 only if no buffered data from the legacy single-output layout remains. Used during migration. |
+| `smarthome-ingest --check-wal-settled` | Rollback gate. With the service stopped, exits 0 and prints `No pending candidate WAL` only if every named output journal under `WAL_DIR` is fully committed. Active, pending, torn, legacy flat or otherwise unknown state fails. See [Deploy → CD](../how-to/deploy-and-upgrade.md). |
 | `smarthome-ingest --quarantine-export FILE` | Writes all unresolved rejected messages to `FILE`. Service must be stopped. |
 | `smarthome-ingest --quarantine-resolve SEGMENT:OFFSET --export FILE` | Deletes rejected messages up to a reviewed export record. See [Deploy → Quarantine](../how-to/deploy-and-upgrade.md#rejected-messages-quarantine). |
 

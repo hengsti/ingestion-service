@@ -88,7 +88,7 @@ No new image needed. Edit the JSON files, then:
 
 ```bash
 docker compose run --rm --no-deps ingest /app/smarthome-ingest --check-config
-docker compose restart ingest
+docker compose up -d --force-recreate ingest   # recreate so env file changes are applied
 ```
 
 If validation fails, nothing changes; the running service keeps its old config.

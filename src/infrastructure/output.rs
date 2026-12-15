@@ -352,7 +352,7 @@ fn reconcile(
         let kind = entry.file_type()?;
         if kind.is_file()
             && (matches!(name.as_str(), ROOT_LOCK | INVENTORY | INVENTORY_TMP)
-                || (present && MQTT_SUBSCRIPTIONS.contains(&name.as_str())))
+                || MQTT_SUBSCRIPTIONS.contains(&name.as_str()))
         {
             continue;
         }

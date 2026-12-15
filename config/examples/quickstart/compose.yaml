@@ -5,7 +5,7 @@ services:
   mosquitto:
     image: eclipse-mosquitto:2
     ports:
-      - "1883:1883"
+      - "127.0.0.1:1883:1883"
     volumes:
       - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
       - mosquitto-data:/mosquitto/data
@@ -13,7 +13,7 @@ services:
   influxdb:
     image: influxdb:2.7
     ports:
-      - "8086:8086"
+      - "127.0.0.1:8086:8086"
     environment:
       DOCKER_INFLUXDB_INIT_MODE: setup
       DOCKER_INFLUXDB_INIT_USERNAME: admin
@@ -30,8 +30,8 @@ services:
     image: smarthome-ingest:local
     depends_on: [mosquitto, influxdb]
     ports:
-      - "8085:8085" # HTTP API
-      - "9090:9090" # Prometheus metrics
+      - "127.0.0.1:8085:8085" # HTTP API
+      - "127.0.0.1:9090:9090" # Prometheus metrics
     volumes:
       - ../..:/app/config:ro # the repository's config/ directory
       - wal:/data/wal

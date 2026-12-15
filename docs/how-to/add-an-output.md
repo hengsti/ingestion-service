@@ -100,7 +100,7 @@ In a route file, add an entry to `outputs`. One route can write to several outpu
 
 ```bash
 docker compose run --rm --no-deps ingest /app/smarthome-ingest --check-config
-docker compose restart ingest
+docker compose up -d --force-recreate ingest   # recreate so the updated env file is applied
 curl -s http://localhost:8085/v1/operations   # each output appears under "sinks"
 ```
 
